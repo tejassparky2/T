@@ -1,0 +1,86 @@
+{
+  "bridge_dir": "",
+  "state_dir": "state",
+  "poll_seconds": 2,
+  "answer_timeout_seconds": 90,
+  "max_request_age_seconds": 300,
+  "stale_processing_seconds": 180,
+  "retention_days_png": 14,
+  "retention_days_requests": 30,
+  "send_images_to_llms": false,
+  "ab_vision_sample_rate": 0.0,
+  "skip_llm_when_no_candidate": false,
+  "news": {
+    "enabled": true,
+    "refresh_minutes": 30,
+    "timeout_seconds": 12
+  },
+  "research": {
+    "enabled": true,
+    "time_utc": "06:15",
+    "weekdays_only": true,
+    "timeout_seconds": 240
+  },
+  "watchlist": {
+    "max_symbols": 4,
+    "votes_needed": 2
+  },
+  "learning": {
+    "mode": "hybrid_judge",
+    "decision_tf_seconds": 3600,
+    "horizon_bars": 12,
+    "barrier_atr": 1.5,
+    "decision_hurdle_tau": 0.04,
+    "commission_r_default": 0.04,
+    "min_votes": 2,
+    "cluster_rho": 0.70,
+    "prior_tau_r": 0.10,
+    "hedge_eta": 0.07,
+    "hedge_alpha": 0.008,
+    "probation_min_neff": 30,
+    "probation_prob_thresh": 0.95,
+    "cusum_h_sigma": 25.0,
+    "adwin_delta": 0.01,
+    "max_risk_mult": 1.0,
+    "allow_upsize": false
+  },
+  "alerts": {
+    "enabled": false,
+    "min_interval_sec": 120,
+    "telegram_bot_token": "",
+    "telegram_chat_id": "",
+    "webhook_url": ""
+  },
+  "providers": {
+    "openai": {
+      "enabled": true,
+      "transport": "api",
+      "api_kind": "openai",
+      "model": "gpt-4.1",
+      "api_key_env": "OPENAI_API_KEY",
+      "bin": "codex",
+      "cli_kind": "codex",
+      "extra_args": []
+    },
+    "claude": {
+      "enabled": true,
+      "transport": "api",
+      "api_kind": "anthropic",
+      "model": "claude-sonnet-4-5",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "bin": "claude",
+      "cli_kind": "claude",
+      "extra_args": []
+    },
+    "gemini": {
+      "enabled": true,
+      "transport": "api",
+      "api_kind": "gemini",
+      "model": "gemini-3.1-pro-preview",
+      "api_key_env": "GEMINI_API_KEY",
+      "bin": "agy",
+      "cli_kind": "agy",
+      "extra_args": []
+    }
+  }
+}

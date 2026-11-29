@@ -1,0 +1,9 @@
+bridge/config.json
+bridge/.env
+bridge/chrome_profile/
+bridge/ai_bridge.log
+bridge/state/
+__pycache__/
+bridge/__pycache__/
+bridge/tests/__pycache__/
+*.tmp

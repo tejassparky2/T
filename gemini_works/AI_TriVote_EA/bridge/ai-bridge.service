@@ -1,0 +1,21 @@
+# systemd *user* service — starts AI TriVote v3 bridge automatically on boot.
+#   mkdir -p ~/.config/systemd/user && cp ai-bridge.service ~/.config/systemd/user/
+#   (edit WorkingDirectory / EnvironmentFile below if the bridge folder is not ~/AI_TriVote_EA/bridge)
+#   systemctl --user daemon-reload && systemctl --user enable --now ai-bridge
+#   sudo loginctl enable-linger $USER        # keep running after SSH logout
+#   journalctl --user -u ai-bridge -f        # follow live logs
+[Unit]
+Description=AI TriVote v3 Neuro-Symbolic Bridge
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/T/gemini_works/AI_TriVote_EA/bridge
+EnvironmentFile=-%h/T/gemini_works/AI_TriVote_EA/bridge/.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/T/gemini_works/AI_TriVote_EA/bridge/ai_bridge.py
+Restart=always
+RestartSec=10
+MemoryMax=1G
+
+[Install]
+WantedBy=default.target
