@@ -15,6 +15,13 @@
 
 > deterministic execution with hard risk limits in code → deterministic trade candidates → AIs as independent judges and researchers, not traders → every approach graded identically, forward-only → changes promoted only with evidence, with full notes and rollback.
 
+On top of that, the owner asked for **an intelligent multi-strategy system with ML, reinforcement learning and LLMs, not one strategy**. My branch now has it, in shadow:
+- a library of strategies plus the AI vote as arms
+- an **RL contextual bandit** that learns which arm works in which market regime
+- an **ML meta-model** that predicts each candidate's net result after costs
+
+Both must beat the AI vote forward before they can drive live trades. That is the safe version of "learns and adapts": fast where it's cheap, slow where luck could fool it.
+
 My proposal is how to get there **from the code that exists today**, so the owner keeps learning instead of restarting.
 
 ## 2. Target design
@@ -22,10 +29,11 @@ My proposal is how to get there **from the code that exists today**, so the owne
 | Layer | What it does | Status on my branch |
 |---|---|---|
 | **1. Execution & risk (MT5 EA)** | Owns sizing, stops, exits and all hard limits: 0.5%/trade cap, daily −2%, weekly −5%, drawdown −5% half size / −10% halt, USD-cluster and total-risk caps, silver ×0.5, Friday flat, tier-1 news / fix / rollover blocks, heartbeat halt, time exit = grading horizon, drift guard, fill write-back | **Done (v4)**, not compiled yet |
-| **2. Candidate generators** | Deterministic rules propose trades on H1: D1/H4 trend + H1 pullback; round-number break/fade (Osler). No candidate = flat, which is a valid decision | **To build** (P1) |
+| **2. Strategy library** | 5 deterministic strategies (trend pullback, 20-bar breakout, mean reversion, H1 momentum, round-number break) plus the AI vote as a 6th arm. No signal = flat, which is a valid decision | **Done (v8)**, `adaptive.py` |
 | **3. AI judges** | 3 independent models get *numbers* (and optionally charts, A/B tested). Each returns P(up/down/neither), APPROVE / HALF / VETO, and the strategy cited. They never see scores, rivals or a shared brief. The direct BUY/SELL vote keeps running in shadow | Direct vote, probabilities, independence: **done**. Judge/veto mode: **to build** |
 | **4. Evidence engine** | Hash-chained ledger and every arm graded identically. Net R after costs, HOLD = 0, Brier vs climatology, episodes with USD clustering, null baselines, live fills, permutation test, correlated-error and bias checks, per-model results | **Done (v3-v6)**, 67 unit tests |
-| **5. Champion / challenger** | The live settings change only through a bounded menu, forward-only paired tests, and a bar that rises with every idea tried. Auto or manual merge, `--revert` | **Done (v5)**. Extend the menu with **"which arm trades live"** (P1) |
+| **4b. Adaptive brain** | **RL:** contextual bandit (Thompson sampling, skeptical hierarchical prior) learns which arm to trust in which regime (trend × volatility). **ML:** ridge meta-model predicts each candidate's net R after costs from context and AI probabilities, trained walk-forward. Both record their pick before the outcome and are graded per regime | **Done (v8)**, in shadow; auto-entered as challengers |
+| **5. Champion / challenger** | The live settings change only through a bounded menu, forward-only paired tests, and a bar that rises with every idea tried. Auto or manual merge, `--revert` | **Done (v5)**. `decision_source` (vote / bandit / meta) is on the menu: **the system itself decides when the learned brain beats the AI vote** (v8) |
 | **6. Research notebook** | Append-only notes: observation → hypothesis → challenger id → result → decision. Failed ideas are kept. The AIs read it only in daily research. They propose challengers, never live changes | Own lessons + challenger log: **done**. Structured notebook: **to build** (P2) |
 | **7. Offline rule lab** | AIs propose *coded* rule changes, tested walk-forward on years of history (rules only, so LLM memory can't leak in), then entered as forward challengers | **Later** (P3); Gemini's `quant_lab.py` is a starting point |
 
@@ -59,7 +67,7 @@ The champion/challenger machinery then **picks which arm trades live**, using th
 | Phase | Work | Gate before the next phase |
 |---|---|---|
 | **P0** (now) | Compile the EA; dry-run on demo for 2 weeks. API transport (port Gemini's `providers.py`). Run the CLIs in a container or under a separate OS user with no secrets | EA compiles. Chart comment shows risk state. `--check` / `--test` show the real models. No limit breached on demo. Fills reconcile with broker history |
-| **P1** | H1 by default (the M15 / H1 shadows decide). Two deterministic candidate generators as `_quant` arms. Judge/veto mode as a second arm. "Live arm" added to the challenger menu. Parallel symbol requests (all symbols within seconds of the bar close) | Arms graded for ≥ 300 episodes. Permutation test and baselines reported |
+| **P1** | H1 by default (the M15 / H1 shadows decide). Judge/veto mode as an arm. Parallel symbol requests (all symbols within seconds of the bar close). More strategies and per-symbol arms | Arms graded for ≥ 300 episodes. Permutation test and baselines reported |
 | **P2** | Structured research notebook. Incremental ledger state (no full replay on each append) and request-folder pruning. Blind market read separate from position management | Notes link to challengers. Replay time flat as the ledger grows |
 | **P3** | Offline rule lab (walk-forward, deflated Sharpe / PBO) feeding forward challengers | A lab rule must still win forward before it trades |
 
@@ -68,7 +76,7 @@ The champion/challenger machinery then **picks which arm trades live**, using th
 ## 6. Honest weaknesses of my branch
 - **EA not compiled.** No MetaEditor in my container. The MQL5 has been checked structurally only.
 - **Depends on subscription CLIs.** The Gemini CLI personal path is dead; there are terms-of-service gray areas; latency is minutes.
-- **No deterministic candidate generator and no judge/veto mode yet.** That is the core of the target design.
+- **The adaptive brain is new (v8)** and has run only in unit tests. Its strategies are simple, and the meta-model is a linear ridge. **No judge/veto mode yet.**
 - **Symbols are still processed one by one.** On M15 with 4 symbols a cycle can take many minutes.
 - **The ledger is fully replayed after each append** (O(N²) over time), and grows ~20 lines per request.
 - The Claude `Read(./**)` permission scoping and the `WebFetch(domain:…)` matching follow the documented syntax but were not tested against a real CLI. Codex and Gemini still have broad read access to local files, hence P0's container / separate-user item.
