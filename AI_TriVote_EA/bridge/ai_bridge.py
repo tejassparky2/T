@@ -42,7 +42,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from learning import Brain, LedgerTampered, parse_research, parse_strategies
+from learning import Brain, LedgerTampered, parse_lean, parse_research, parse_strategies
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
@@ -294,7 +294,8 @@ class Bridge:
             (req / f"answer_{name}.txt").write_text(text or f"ERROR: {err}", encoding="utf-8")
             dec, conf, sl, tp = parse_answer(text) if text else ("ERROR", 0, 0.0, 0.0)
             parsed[name] = {"decision": dec, "confidence": conf, "sl": sl, "tp": tp,
-                            "strategies": parse_strategies(text) if dec in ("BUY", "SELL") else []}
+                            "strategies": parse_strategies(text) if dec in ("BUY", "SELL") else [],
+                            "lean": parse_lean(text) if dec == "HOLD" else "NONE"}
 
         if "bid" in meta and "ask" in meta:
             self.brain.record_calls(meta, parsed)       # locked in before any outcome is known
@@ -308,7 +309,8 @@ class Bridge:
         lines = []
         for name, p in parsed.items():
             b = board.get(name, {})
-            log.info("  %-8s -> %-5s conf %3d  SL %s  TP %s  %s  w=%.2f%s", name, p["decision"], p["confidence"],
+            log.info("  %-8s -> %-5s conf %3d  SL %s  TP %s  %s  w=%.2f%s", name,
+                     p["decision"] + (f"(lean {p['lean']})" if p["decision"] == "HOLD" else ""), p["confidence"],
                      p["sl"], p["tp"], ",".join(p["strategies"]) or "-", b.get("weight", 1),
                      " (benched)" if b.get("benched") else "")
             lines.append(f"{name}={p['decision']}|{p['confidence']}|{p['sl']}|{p['tp']}|w{b.get('weight', 1)}"
@@ -572,6 +574,10 @@ async def main():
         print("SCOREBOARD\n" + bridge.brain.scoreboard_text())
         print("\nSTRATEGIES\n" + bridge.brain.strategies_text())
         print("\nWATCHLIST:", bridge.brain.stats()["watchlist"])
+        cr = bridge.brain.clean_rate()
+        print(f"\nPASSIVITY: clean-move rate {'n/a' if cr is None else f'{cr:.0%}'} | HOLD penalty now "
+              f"{bridge.brain.hold_penalty():.2f} | {bridge.brain.drought()} decisions since the last trade "
+              f"(drought mode after {bridge.brain.cfg['drought_decisions']})")
         return
     if args.test:
         prompt = ("Connectivity test. Reply with one short sentence, then end with exactly:\n"

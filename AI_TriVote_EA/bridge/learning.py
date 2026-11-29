@@ -51,8 +51,17 @@ DEFAULT_LEARNING = {
     "weight_prior": 10,          # evidence needed before weights move much
     "bench_after": 20,           # graded calls before an AI can be benched
     "bench_below": -0.30,        # benched if recent average points per call is below this
-    "hold_penalty": 0.30,        # HOLD while a clean 1.5 ATR move happened
+    "hold_penalty": 0.30,        # starting HOLD penalty (missed clean move) until the market rate is known
     "hold_bonus": 0.05,          # HOLD in chop
+    "passivity_cost": 0.15,      # auto-tune the HOLD penalty so "always HOLD" costs ~this per call
+    "hold_penalty_min": 0.15,
+    "hold_penalty_max": 0.80,
+    "clean_window": 300,         # recent market windows used to measure how often clean moves happen
+    "lean_factor": 0.25,         # HOLD + LEAN is graded as a quarter-size virtual trade
+    "passive_hold_rate": 0.85,   # flagged PASSIVE when holding more than this share of recent calls
+    "drought_decisions": 48,     # consecutive no-trade decisions before drought mode
+    "drought_lead_conf": 65,     # drought mode: the leading AI needs at least this confidence
+    "drought_risk_mult": 0.5,    # drought mode trades at half size
     "error_penalty": 0.20,       # no valid answer
     "max_risk_mult": 1.5,        # cap on the lot multiplier sent to the EA
     "max_strategies": 14,        # active + probation
@@ -200,6 +209,20 @@ def normalize_levels(direction: str, entry: float, sl: float, tp: float, atr: fl
     return entry - sign * d_sl, entry + sign * d_tp
 
 
+def clean_move(entry: float, atr: float, spread: float, bars: list[Bar], horizon: int):
+    """Did a clean 1.5 ATR move (before a 1 ATR adverse move) happen in either direction?
+    True / False, or None while the window is still open."""
+    atr = atr or abs(entry) * 0.001
+    half = spread / 2
+    up = simulate("BUY", entry + half, entry - atr, entry + 1.5 * atr, bars, spread, horizon)
+    dn = simulate("SELL", entry - half, entry + atr, entry - 1.5 * atr, bars, spread, horizon)
+    if (up and up[0] == "TP") or (dn and dn[0] == "TP"):
+        return True
+    if up and dn:
+        return False
+    return None
+
+
 # --------------------------------------------------------------------------------------------
 class Brain:
     def __init__(self, state_dir: Path, ai_names: list[str], cfg: dict | None = None):
@@ -228,6 +251,8 @@ class Brain:
         biases: dict[str, dict] = {}
         watchlist = None
         last_research = ""
+        cleans: list[bool] = []
+        decisions: list[str] = []
 
         for e in self.ledger.entries:
             t = e["t"]
@@ -245,6 +270,8 @@ class Brain:
                 if not p:
                     continue
                 p["graded"] = e
+                if e.get("clean") is not None:
+                    cleans.append(bool(e["clean"]))
                 name = p["ai"]
                 a = ai.setdefault(name, {"pts": [], "trades": 0, "wins": 0, "total": 0.0, "calls": []})
                 a["pts"].append(e["points"])
@@ -270,6 +297,8 @@ class Brain:
                 a = ai.setdefault(b["ai"], {"pts": [], "trades": 0, "wins": 0, "total": 0.0, "calls": []})
                 a["pts"].append(e["points"])
                 a["total"] += e["points"]
+            elif t == "decision":
+                decisions.append(e["decision"])
             elif t == "watchlist":
                 watchlist = e["symbols"]
             elif t == "research":
@@ -280,6 +309,7 @@ class Brain:
             "pending": {k: v for k, v in preds.items() if "graded" not in v},
             "pending_bias": {k: v for k, v in biases.items() if "graded" not in v},
             "watchlist": watchlist, "last_research": last_research,
+            "cleans": cleans, "decisions": decisions,
         }
         return self._cache
 
@@ -288,7 +318,9 @@ class Brain:
         c, st = self.cfg, self.stats()
         out = {}
         for name in self.ais:
-            a = st["ai"].get(name, {"pts": [], "trades": 0, "wins": 0, "total": 0.0})
+            a = st["ai"].get(name, {"pts": [], "trades": 0, "wins": 0, "total": 0.0, "calls": []})
+            last = [p["decision"] for p, _ in a.get("calls", [])[-c["weight_window"]:] if p["decision"] != "ERROR"]
+            hold_rate = sum(d == "HOLD" for d in last) / len(last) if last else 0.0
             recent = a["pts"][-c["weight_window"]:]
             avg = sum(recent) / len(recent) if recent else 0.0
             # shrink toward 0 while there is little evidence: 1 lucky call can't buy a big weight
@@ -298,6 +330,8 @@ class Brain:
                 "trades": a["trades"], "win_rate": round(a["wins"] / a["trades"], 3) if a["trades"] else 0.0,
                 "weight": round(clamp(1 + shrunk, c["weight_min"], c["weight_max"]), 3),
                 "benched": len(recent) >= c["bench_after"] and avg < c["bench_below"],
+                "hold_rate": round(hold_rate, 3),
+                "passive": len(last) >= c["bench_after"] and hold_rate > c["passive_hold_rate"],
             }
         # never bench so many that fewer than 2 AIs can vote
         active = [n for n in out if not out[n]["benched"]]
@@ -308,6 +342,28 @@ class Brain:
                 out[n]["benched"] = False
                 active.append(n)
         return out
+
+    def clean_rate(self) -> float | None:
+        cl = self.stats()["cleans"][-self.cfg["clean_window"]:]
+        return sum(cl) / len(cl) if len(cl) >= 30 else None
+
+    def hold_penalty(self) -> float:
+        """Penalty for HOLD when a clean move was missed, tuned so that always-HOLD loses ~passivity_cost/call:
+        EV(hold) = -pen*m + bonus*(1-m) = -passivity_cost  ->  pen = (passivity_cost + bonus*(1-m)) / m"""
+        c, m = self.cfg, self.clean_rate()
+        if not m:
+            return c["hold_penalty"]
+        return round(clamp((c["passivity_cost"] + c["hold_bonus"] * (1 - m)) / m,
+                           c["hold_penalty_min"], c["hold_penalty_max"]), 3)
+
+    def drought(self) -> int:
+        """Consecutive decisions (all symbols) without a trade."""
+        n = 0
+        for d in reversed(self.stats()["decisions"]):
+            if d in ("BUY", "SELL"):
+                break
+            n += 1
+        return n
 
     def strategy_table(self) -> dict[str, dict]:
         out = {}
@@ -337,12 +393,14 @@ class Brain:
                 sl, tp = normalize_levels(dec, entry, sl, tp, float(req.get("atr", 0)),
                                           float(req.get("sl_atr", 1.5)), float(req.get("tp_atr", 3.0)))
             strats = [s for s in a.get("strategies", []) if known.get(s, {}).get("status") in ("active", "probation")]
+            lean = a.get("lean", "NONE") if dec == "HOLD" else "NONE"
             self._append("prediction", id=pid, req=req["id"], ai=name, symbol=req["symbol"],
                          market_key=req.get("market_key", file_key(req["symbol"])), decision=dec,
                          confidence=int(a.get("confidence", 0)), entry=entry, sl=sl, tp=tp,
                          spread=max(ask - bid, 0.0), atr=float(req.get("atr", 0)),
                          server_time=int(req.get("server_time", 0)),
-                         bar_seconds=int(req.get("bar_seconds", 900)), strategies=strats[:3])
+                         bar_seconds=int(req.get("bar_seconds", 900)), strategies=strats[:3], lean=lean,
+                         sl_atr=float(req.get("sl_atr", 1.5)), tp_atr=float(req.get("tp_atr", 3.0)))
 
     # ---------------------------------------------------------------- grading (real prices only)
     def grade_pending(self, market_dir: Path) -> int:
@@ -355,6 +413,9 @@ class Brain:
                 cache[key] = read_bars(Path(market_dir) / f"{key}_M15.csv")
             start = p["server_time"] - p["server_time"] % p.get("bar_seconds", 900)
             bars = [b for b in cache[key] if b.time >= start]
+            mid = p["entry"] if p["decision"] == "HOLD" else \
+                (p["entry"] - p["spread"] / 2 if p["decision"] == "BUY" else p["entry"] + p["spread"] / 2)
+            clean = clean_move(mid, p["atr"], p["spread"], bars, c["horizon_bars"])
             if p["decision"] in ("BUY", "SELL"):
                 res = simulate(p["decision"], p["entry"], p["sl"], p["tp"], bars, p["spread"], c["horizon_bars"])
                 if not res:
@@ -362,20 +423,22 @@ class Brain:
                 outcome, r = res
                 r = clamp(r, -1.2, 6.0)
                 pts = r * (0.5 + p["confidence"] / 200)
-            else:  # HOLD: was there a clean move it should have taken?
-                atr = p["atr"] or abs(p["entry"]) * 0.001
-                half = p["spread"] / 2
-                up = simulate("BUY", p["entry"] + half, p["entry"] - atr, p["entry"] + 1.5 * atr, bars, p["spread"],
-                              c["horizon_bars"])
-                dn = simulate("SELL", p["entry"] - half, p["entry"] + atr, p["entry"] - 1.5 * atr, bars,
-                              p["spread"], c["horizon_bars"])
-                if (up and up[0] == "TP") or (dn and dn[0] == "TP"):
-                    outcome, r, pts = "HOLD_MISSED", 0.0, -c["hold_penalty"]
-                elif up and dn:
-                    outcome, r, pts = "HOLD_OK", 0.0, c["hold_bonus"]
-                else:
+            else:  # HOLD: missed a clean move? + its LEAN as a quarter-size virtual trade
+                if clean is None:
                     continue
-            self._append("grade", id=pid, outcome=outcome, r=round(r, 3), points=round(pts, 3))
+                lean, lean_r = p.get("lean", "NONE"), 0.0
+                if lean in ("BUY", "SELL"):
+                    le = p["entry"] + (p["spread"] / 2 if lean == "BUY" else -p["spread"] / 2)
+                    lsl, ltp = normalize_levels(lean, le, 0, 0, p["atr"], p.get("sl_atr", 1.5), p.get("tp_atr", 3.0))
+                    lres = simulate(lean, le, lsl, ltp, bars, p["spread"], c["horizon_bars"])
+                    if not lres:
+                        continue
+                    lean_r = clamp(lres[1], -1.2, 6.0)
+                pen = self.hold_penalty()
+                outcome = "HOLD_MISSED" if clean else "HOLD_OK"
+                r = lean_r
+                pts = (-pen if clean else c["hold_bonus"]) + c["lean_factor"] * lean_r
+            self._append("grade", id=pid, outcome=outcome, r=round(r, 3), points=round(pts, 3), clean=clean)
             graded += 1
         graded += self._grade_biases(market_dir)
         if graded:
@@ -427,7 +490,29 @@ class Brain:
                 active.remove(name)
 
     # ---------------------------------------------------------------- weighted decision
-    def decide(self, req: dict, answers: dict[str, dict]) -> dict:
+    def decide(self, req: dict, answers: dict[str, dict], record: bool = True) -> dict:
+        d = self._decide(req, answers)
+        if record:
+            self._append("decision", req=req.get("id", ""), symbol=req.get("symbol", ""), decision=d["decision"],
+                         mode=d.get("mode", "normal"))
+        return d
+
+    def _drought_trade(self, req, answers, board, active):
+        """Safe fallback after a long no-trade streak: one confident AI + one supporting vote or lean,
+        nobody against, half size."""
+        c = self.cfg
+        for side, opp in (("BUY", "SELL"), ("SELL", "BUY")):
+            leads = [a for a in active if answers[a]["decision"] == side
+                     and answers[a].get("confidence", 0) >= c["drought_lead_conf"] and board[a]["weight"] >= 0.95]
+            support = [a for a in active if a not in leads and (answers[a]["decision"] == side or
+                       (answers[a]["decision"] == "HOLD" and answers[a].get("lean") == side))]
+            against = [a for a in active if answers[a]["decision"] == opp or
+                       (answers[a]["decision"] == "HOLD" and answers[a].get("lean") == opp)]
+            if leads and len(leads) + len(support) >= 2 and not against:
+                return side, leads, support
+        return None
+
+    def _decide(self, req: dict, answers: dict[str, dict]) -> dict:
         board = self.board()
         table = self.strategy_table()
         active = [a for a in answers if a in board and not board[a]["benched"] and answers[a]["decision"] != "ERROR"]
@@ -436,14 +521,19 @@ class Brain:
         need = self.cfg["min_votes"] if len(active) >= 3 else 2
         side_n = {s: sum(answers[a]["decision"] == s for a in active) for s in ("BUY", "SELL")}
         side_w = {s: sum(board[a]["weight"] for a in active if answers[a]["decision"] == s) for s in ("BUY", "SELL")}
-        side = None
+        side, mode = None, "normal"
         for s, o in (("BUY", "SELL"), ("SELL", "BUY")):
             if side_n[s] >= need and side_w[s] > side_w[o]:
                 side = s
+        dry = self.drought()
+        if not side and dry >= self.cfg["drought_decisions"]:
+            dt_ = self._drought_trade(req, answers, board, active)
+            if dt_:
+                side, mode = dt_[0], "drought"
         if not side:
-            return {"decision": "NONE", "sl": 0, "tp": 0, "mult": 1.0,
+            return {"decision": "NONE", "sl": 0, "tp": 0, "mult": 1.0, "mode": "normal",
                     "reason": f"no weighted majority (BUY {side_n['BUY']}/{side_w['BUY']:.2f} "
-                              f"SELL {side_n['SELL']}/{side_w['SELL']:.2f})"}
+                              f"SELL {side_n['SELL']}/{side_w['SELL']:.2f}); {dry} decisions without a trade"}
         agree = [a for a in active if answers[a]["decision"] == side]
         entry = float(req["ask"] if side == "BUY" else req["bid"])
         wsum = sum(board[a]["weight"] for a in agree)
@@ -457,20 +547,27 @@ class Brain:
         used = {s for a in agree for s in answers[a].get("strategies", []) if table.get(s, {}).get("n", 0) >= 5}
         strat_r = sum(table[s]["avg_r"] for s in used) / len(used) if used else 0.0
         mult = clamp((wsum / len(agree)) * (1 + 0.3 * math.tanh(2 * strat_r)), 0.5, self.cfg["max_risk_mult"])
+        if mode == "drought":
+            mult = round(clamp(mult * self.cfg["drought_risk_mult"], 0.1, 0.75), 2)
         digits = int(req.get("digits", 5))
         reason = f"{side} {len(agree)}/{len(active)} weight {side_w[side]:.2f} vs " \
                  f"{side_w['SELL' if side == 'BUY' else 'BUY']:.2f}"
+        if mode == "drought":
+            reason = f"DROUGHT MODE after {dry} no-trade decisions: {side} by " + ", ".join(agree) + \
+                     " + lean support, nobody against, half size"
         if used:
             reason += " | strategies " + ", ".join(f"{s}({table[s]['avg_r']:+.2f}R)" for s in sorted(used))
         return {"decision": side, "sl": round(sl, digits), "tp": round(tp, digits), "mult": round(mult, 2),
-                "reason": reason}
+                "reason": reason, "mode": mode}
 
     # ---------------------------------------------------------------- prompt context (in-context learning)
     def scoreboard_text(self) -> str:
         lines = []
         for name, b in sorted(self.board().items(), key=lambda kv: kv[1]["total"], reverse=True):
             lines.append(f"  {name:8s} {b['total']:+8.2f} pts | recent avg {b['recent_avg']:+.2f}/call | "
-                         f"{b['trades']} trades, win {b['win_rate'] * 100:.0f}% | weight {b['weight']:.2f}"
+                         f"{b['trades']} trades, win {b['win_rate'] * 100:.0f}% | HOLD {b['hold_rate'] * 100:.0f}% | "
+                         f"weight {b['weight']:.2f}"
+                         f"{' | PASSIVE (holding too often - it is costing points)' if b['passive'] else ''}"
                          f"{' | BENCHED (votes ignored until it improves)' if b['benched'] else ''}")
         return "\n".join(lines)
 
@@ -516,9 +613,13 @@ class Brain:
                 f"  BUY/SELL = virtual trade from the current bid/ask with your SL/TP (sane limits 0.5-3 ATR SL, "
                 f"0.5-6 ATR TP; otherwise the default 1.5/3 ATR is used), max {c['horizon_bars']} M15 bars, spread "
                 f"included, a bar touching both SL and TP counts as SL. Points = R x (0.5 + confidence/200).\n"
-                f"  HOLD = {-c['hold_penalty']:+.2f} if a clean 1.5 ATR move happened that you missed, "
-                f"{c['hold_bonus']:+.2f} if the market chopped. No valid answer = {-c['error_penalty']:+.2f}.\n"
-                f"  Votes are weighted by recent points; AIs with poor recent points get benched.")
+                f"  HOLD = {-self.hold_penalty():+.2f} if a clean 1.5 ATR move happened that you missed "
+                f"(auto-tuned so that always holding loses ~{c['passivity_cost']:.2f}/call), "
+                f"{c['hold_bonus']:+.2f} if the market chopped. HOLD is NOT a safe place to hide.\n"
+                f"  With HOLD you must give a LEAN (BUY/SELL/NONE): it is graded as a {c['lean_factor']:.2f}-size "
+                f"virtual trade and can trigger a half-size trade in drought mode.\n"
+                f"  No valid answer = {-c['error_penalty']:+.2f}. "
+                f"Votes are weighted by recent points; AIs with poor recent points get benched.")
 
     def learning_context(self, ai: str, symbol: str, brief: str = "", lessons: str = "") -> str:
         s = "=== LEARNING CONTEXT (scoring system - read only) ===\n"
@@ -527,6 +628,13 @@ class Brain:
         s += f"PERFORMANCE ON {symbol}:\n" + self.symbol_text(symbol) + "\n"
         s += "STRATEGY LIBRARY (points decide which survive):\n" + self.strategies_text() + "\n"
         s += "SCORING RULES:\n" + self.scoring_rules_text() + "\n"
+        dry = self.drought()
+        if dry >= self.cfg["drought_decisions"]:
+            s += (f"SYSTEM STATUS: DROUGHT - {dry} decisions in a row without a trade. A half-size trade is taken "
+                  f"when one AI calls BUY/SELL with confidence >= {self.cfg['drought_lead_conf']} and another AI "
+                  f"agrees or LEANS the same way, with nobody against. If you see a real edge, say so.\n")
+        else:
+            s += f"SYSTEM STATUS: {dry} decisions since the last trade.\n"
         if brief:
             s += "TODAY'S RESEARCH BRIEF (from all three AIs):\n" + brief[:1800] + "\n"
         if lessons:
@@ -535,9 +643,10 @@ class Brain:
 
     @staticmethod
     def output_extra() -> str:
-        return ("\nADDITIONAL REQUIRED LINE (put it right after TAKE_PROFIT): "
+        return ("\nADDITIONAL REQUIRED LINES (put them right after TAKE_PROFIT):\n"
                 "STRATEGIES: 1-3 names from the strategy library that this call is based on, comma separated "
-                "(you may stack strategies for confluence; use NONE for HOLD).\n")
+                "(you may stack strategies for confluence; use NONE for HOLD)\n"
+                "LEAN: BUY or SELL or NONE   (required with HOLD: the side you would take if you had to)\n")
 
     # ---------------------------------------------------------------- daily research
     def record_biases(self, date: str, ai: str, biases: dict[str, str], market_dir: Path):
@@ -632,6 +741,11 @@ def parse_strategies(text: str) -> list[str]:
     if raw.upper().startswith("NONE"):
         return []
     return [n for n in (strat_name(x) for x in re.split(r"[,+/;|]", raw)) if n][:3]
+
+
+def parse_lean(text: str) -> str:
+    m = re.findall(r"LEAN\s*[:\-]\s*\**\s*(BUY|SELL|NONE)", text or "", re.I)
+    return m[-1].upper() if m else "NONE"
 
 
 def _field(text: str, name: str) -> str:

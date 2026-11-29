@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from learning import (Bar, Brain, LedgerTampered, normalize_levels, parse_research,  # noqa: E402
+from learning import (Bar, Brain, LedgerTampered, normalize_levels, parse_lean, parse_research,  # noqa: E402
                       parse_strategies, simulate)
 
 T0 = 1_764_400_000 - 1_764_400_000 % 900   # an M15 bar open (server-time seconds)
@@ -25,8 +25,8 @@ def req(rid, sym="EURUSD", bid=1.1000, ask=1.1001, atr=0.0010, t=T0):
             "server_time": str(t + 10), "bar_seconds": "900", "sl_atr": "1.5", "tp_atr": "3.0", "digits": "5"}
 
 
-def ans(dec, conf=80, sl=0.0, tp=0.0, strategies=()):
-    return {"decision": dec, "confidence": conf, "sl": sl, "tp": tp, "strategies": list(strategies)}
+def ans(dec, conf=80, sl=0.0, tp=0.0, strategies=(), lean="NONE"):
+    return {"decision": dec, "confidence": conf, "sl": sl, "tp": tp, "strategies": list(strategies), "lean": lean}
 
 
 class TestSimulate(unittest.TestCase):
@@ -183,6 +183,84 @@ class TestBrain(unittest.TestCase):
         write_bars(self.market / "EURUSD_D1.csv", d1, forming=False)
         self.assertEqual(self.brain.grade_pending(self.market), 1)
         self.assertAlmostEqual(self.brain.board()["gemini"]["total"], 0.30)
+
+
+def rally_rows(t):
+    """one 4-hour window: flat bar, then a +4.5 ATR rally, then flat"""
+    return [Bar(t, 1.1, 1.1001, 1.0999, 1.1), Bar(t + 900, 1.1, 1.1045, 1.0999, 1.104)] + \
+           [Bar(t + k * 900, 1.104, 1.1041, 1.1039, 1.104) for k in range(2, 7)]
+
+
+class TestNoHiding(unittest.TestCase):
+    """HOLD must never be a safe place to hide, and the system must not freeze."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.market = self.dir / "market"
+        self.market.mkdir()
+        self.brain = Brain(self.dir / "state", ["chatgpt", "claude", "gemini"])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_hold_penalty_autotunes_to_market(self):
+        self.assertEqual(self.brain.hold_penalty(), 0.30)               # default until 30 windows seen
+        for i, clean in enumerate([True] * 20 + [False] * 20):          # market with clean moves 50% of the time
+            self.brain._append("prediction", id=f"p{i}", req="r", ai="claude", symbol="EURUSD", decision="HOLD")
+            self.brain._append("grade", id=f"p{i}", outcome="X", r=0.0, points=0.0, clean=clean)
+        # always-HOLD EV = -pen*0.5 + 0.05*0.5 must equal -0.15  ->  pen = 0.35
+        self.assertAlmostEqual(self.brain.hold_penalty(), 0.35)
+
+    def test_lean_is_graded(self):
+        self.brain.record_calls(req("r1"), {"chatgpt": ans("HOLD", lean="BUY"), "claude": ans("HOLD", lean="NONE"),
+                                            "gemini": ans("HOLD", lean="SELL")})
+        write_bars(self.market / "EURUSD_M15.csv", rally_rows(T0))
+        self.assertEqual(self.brain.grade_pending(self.market), 3)
+        b = self.brain.board()
+        self.assertAlmostEqual(b["claude"]["total"], -0.30)            # missed the move, no lean
+        self.assertGreater(b["chatgpt"]["total"], b["claude"]["total"])  # leaned the right way: softened
+        self.assertLess(b["gemini"]["total"], b["claude"]["total"])      # leaned the wrong way: worse
+        self.assertEqual(b["chatgpt"]["trades"], 0)                      # a lean is not a trade
+
+    def test_always_hold_is_flagged_and_loses(self):
+        rows = []
+        for i in range(25):
+            t = T0 + i * 7 * 900
+            self.brain.record_calls(req(f"r{i}", t=t), {"chatgpt": ans("BUY", 70), "claude": ans("HOLD"),
+                                                       "gemini": ans("BUY", 70)})
+            rows += rally_rows(t)
+        write_bars(self.market / "EURUSD_M15.csv", rows)
+        self.brain.grade_pending(self.market)
+        b = self.brain.board()
+        self.assertTrue(b["claude"]["passive"])
+        self.assertLess(b["claude"]["total"], 0)
+        self.assertFalse(b["chatgpt"]["passive"])
+        self.assertIn("PASSIVE", self.brain.scoreboard_text())
+
+    def _dry(self, n):
+        for i in range(n):
+            self.brain._append("decision", req=f"d{i}", symbol="EURUSD", decision="NONE", mode="normal")
+
+    def test_drought_mode_is_safe(self):
+        lone = {"chatgpt": ans("BUY", 70), "claude": ans("HOLD", lean="BUY"), "gemini": ans("HOLD", lean="NONE")}
+        self.assertEqual(self.brain.decide(req("a"), lone)["decision"], "NONE")   # normal mode: 1 vote is not enough
+        self._dry(48)
+        d = self.brain.decide(req("b"), lone)
+        self.assertEqual((d["decision"], d["mode"]), ("BUY", "drought"))
+        self.assertLessEqual(d["mult"], 0.75)                                     # half size
+        self.assertEqual(self.brain.drought(), 0)                                 # trade resets the streak
+        self._dry(48)
+        against = dict(lone, gemini=ans("HOLD", lean="SELL"))                     # anyone against -> no trade
+        self.assertEqual(self.brain.decide(req("c"), against)["decision"], "NONE")
+        weak = dict(lone, chatgpt=ans("BUY", 50))                                 # leader not confident -> no trade
+        self.assertEqual(self.brain.decide(req("d"), weak)["decision"], "NONE")
+        alone = dict(lone, claude=ans("HOLD", lean="NONE"))                       # no support -> no trade
+        self.assertEqual(self.brain.decide(req("e"), alone)["decision"], "NONE")
+
+    def test_parse_lean(self):
+        self.assertEqual(parse_lean("DECISION: HOLD\nLEAN: **sell**"), "SELL")
+        self.assertEqual(parse_lean("DECISION: HOLD"), "NONE")
 
 
 class TestParsing(unittest.TestCase):

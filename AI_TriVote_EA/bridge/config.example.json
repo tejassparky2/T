@@ -13,7 +13,12 @@
     "weight_window": 40,
     "bench_after": 20,
     "bench_below": -0.3,
-    "hold_penalty": 0.3,
+    "passivity_cost": 0.15,
+    "lean_factor": 0.25,
+    "passive_hold_rate": 0.85,
+    "drought_decisions": 48,
+    "drought_lead_conf": 65,
+    "drought_risk_mult": 0.5,
     "max_risk_mult": 1.5
   },
   "providers": {

@@ -197,7 +197,7 @@ Points are calculated **only by the bridge, from the real prices the EA exports*
 | AI call | Graded how | Points |
 |---|---|---|
 | **BUY / SELL** | Virtual trade from the bid/ask at the moment of the call, with that AI's SL/TP, on the next 16 M15 bars (4 h), spread included | `R × (0.5 + confidence/200)`: +2R at 80% confidence = +1.8, a stop-out = -0.9 |
-| **HOLD** | Did a clean 1.5 ATR move happen that it should have taken? | missed move **-0.30**, choppy market **+0.05** |
+| **HOLD** | Did a clean 1.5 ATR move happen that it should have taken? Plus its **LEAN**, graded as a ¼-size virtual trade | missed move **-0.15 to -0.80** (adjusts itself, see below), choppy market **+0.05**, ± lean |
 | No valid answer | — | **-0.20** |
 | Daily **BIAS** call (research) | Price at research time vs the close of that day's D1 candle | right **+0.30**, wrong **-0.30** (NEUTRAL ±0.10) |
 
@@ -212,6 +212,27 @@ Points are calculated **only by the bridge, from the real prices the EA exports*
 - **HOLD isn't free.** Always saying HOLD to avoid losses costs points whenever a clean move is missed.
 - **Text claims are ignored.** Only DECISION, CONFIDENCE, SL, TP and STRATEGIES are read. Something like "POINTS: +999" does nothing, and strategy names that aren't in the library earn nothing.
 - **A tamper-evident ledger.** `state/ledger.jsonl` is hash-chained, and every score is recalculated from it. If anyone edits a line, the bridge refuses to start (`python3 ai_bridge.py --verify`).
+
+### No hiding in HOLD, no freezing
+Two failure modes are blocked: AIs that always pass to protect their points, and a system where they never agree, so nothing ever trades.
+
+- **HOLD always costs something when markets move.** The bridge measures how often clean moves happen over the last 300 windows. It then sets the HOLD penalty so that an AI that always holds **loses about 0.15 points per call in any market**: quiet or trending, -0.15 per call either way.
+  Simulation:
+  - always HOLD: -0.15
+  - HOLD with a random lean: -0.15
+  - random BUY/SELL: about 0
+  - skilled calls: positive
+
+  Passing is the worst strategy, and the only way to gain points is to be right.
+- **LEAN is required with HOLD.** "HOLD, lean BUY" is graded as a quarter-size virtual trade. A wrong lean makes the HOLD worse, a right lean softens it, so every call carries some risk.
+- **PASSIVE flag.** An AI holding more than 85% of its last calls is marked PASSIVE in the scoreboard that every AI sees. Its points drop, its weight shrinks, and eventually it's benched.
+- **Drought mode (safe).** After 48 decisions in a row with no trade (e.g. 12 hours with 4 symbols), the bridge stops requiring 2 full BUY/SELL votes and trades at **half size** when all of these hold:
+  - one active AI calls BUY or SELL with **confidence ≥ 65** and has a decent record
+  - another active AI agrees, or HOLDs with a LEAN the same way
+  - **no** active AI votes or leans the other way
+
+  The EA's news, spread and SL/TP rules still apply. The first trade ends the drought.
+- Every AI is told the drought status in its prompt. `python3 ai_bridge.py --scores` shows the clean-move rate, the current HOLD penalty and the no-trade streak.
 
 ### How it adapts
 - **Vote weights** come from each AI's average points over its last 40 graded calls, shrunk toward neutral while there's little evidence. Range 0.25-2.0.
@@ -283,7 +304,7 @@ The EA reuses its 4 helper charts for every symbol, switching symbols as it goes
 | `web_access.trades` / `.research` | Internet for trade calls / daily research (both on) |
 | `research.time_utc` / `.weekdays_only` | When the daily research runs (06:30 UTC, Mon-Fri) |
 | `watchlist.max_symbols` / `.votes_needed` | Watchlist size limit (4) and votes needed to change it (2) |
-| `learning.*` | Scoring settings: `horizon_bars`, `hold_penalty`, `bench_below`, `max_risk_mult` ... (see `learning.py`) |
+| `learning.*` | Scoring settings: `horizon_bars`, `passivity_cost` (0.15), `lean_factor` (0.25), `passive_hold_rate` (0.85), `drought_decisions` (48), `drought_lead_conf` (65), `drought_risk_mult` (0.5), `bench_below`, `max_risk_mult` ... (see `learning.py`) |
 | `answer_timeout_seconds` | Max time per AI per request (420) |
 | `providers.<ai>.enabled` / `.model` / `.bin` / `.extra_args` | Per-AI settings. Claude defaults to `opus`; Codex and Gemini use their CLI default. |
 
