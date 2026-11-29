@@ -1,8 +1,21 @@
 {
   "bridge_dir": "",
+  "state_dir": "state",
   "poll_seconds": 2,
-  "answer_timeout_seconds": 300,
+  "answer_timeout_seconds": 420,
   "max_request_age_seconds": 900,
+  "web_access": { "trades": true, "research": true },
+  "research":  { "enabled": true, "time_utc": "06:30", "weekdays_only": true, "timeout_seconds": 1500 },
+  "watchlist": { "max_symbols": 4, "votes_needed": 2 },
+  "learning": {
+    "horizon_bars": 16,
+    "min_votes": 2,
+    "weight_window": 40,
+    "bench_after": 20,
+    "bench_below": -0.3,
+    "hold_penalty": 0.3,
+    "max_risk_mult": 1.5
+  },
   "providers": {
     "chatgpt": { "enabled": true, "bin": "codex",  "model": "",     "extra_args": ["-c", "model_reasoning_effort=\"high\""] },
     "claude":  { "enabled": true, "bin": "claude", "model": "opus", "extra_args": [] },
