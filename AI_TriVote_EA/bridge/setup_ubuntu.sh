@@ -13,6 +13,16 @@ if [ "$(id -u)" -eq 0 ]; then
   exit 1
 fi
 
+ARCH="$(uname -m)"
+if [ "$ARCH" != "x86_64" ]; then
+  echo "WARNING: this VPS is $ARCH (ARM), not x86_64."
+  echo "MetaTrader 5 is an x86 Windows program: Wine cannot run it on ARM and the official"
+  echo "MT5 Linux installer will fail. The AI CLIs and the bridge DO work on ARM."
+  echo "Use an x86 (AMD/Intel) VPS for MT5, e.g. an Oracle VM.Standard.E4/E5.Flex shape."
+  read -r -p "Continue anyway (installs everything except a working MT5)? [y/N] " ans
+  [ "${ans,,}" = "y" ] || exit 1
+fi
+
 sudo apt update
 sudo apt install -y curl wget ca-certificates python3
 

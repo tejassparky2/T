@@ -30,6 +30,14 @@ MT5 is a Windows program, but MetaQuotes officially supports running it on Linux
 
 **VPS size:** at least 2 vCPU and 4 GB RAM (MT5 under Wine plus 3 CLIs running at once). Ubuntu 22.04 or 24.04.
 
+**The VPS must be x86_64 (AMD/Intel), not ARM.** Check with `uname -m`: it must say `x86_64`. MT5 doesn't run on ARM (`aarch64`) servers such as Oracle's free **Ampere A1** shapes.
+
+**Oracle Cloud notes:**
+- Pick an AMD shape (`VM.Standard.E4.Flex` / `E5.Flex`), not `A1.Flex`.
+- Don't open port 3389 to the internet. Oracle's Ubuntu images block it by default (`iptables`), and that's good. Connect Remote Desktop through SSH instead:
+  `ssh -L 3389:localhost:3389 trader@YOUR_VPS_IP`, then in Remote Desktop connect to `localhost`.
+- Oracle can reclaim idle *Always Free* instances. A paid shape (or a Pay-As-You-Go account) avoids that.
+
 ### 1. Create a normal user (if you only have root)
 ```bash
 adduser trader
