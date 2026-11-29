@@ -254,6 +254,37 @@ Until `_ensemble` beats `_random` and `_trend` after costs over several hundred 
 - **Splits:** results with vs against the D1 trend, and charts+numbers vs numbers only (the A/B test, `InpChartsMode=2`).
 - **By model:** results per model version.
 
+### Adaptive layer: many strategies + machine learning + reinforcement learning + LLMs
+TriVote is no longer one strategy. On every request the bridge (`adaptive.py`):
+1. **Computes the market context** from closed H1/D1 bars:
+   - D1 trend and trend strength
+   - volatility percentile over ~1 year
+   - H1 slope and 20-bar momentum
+   - distance from the 20-bar mean, position in the recent range
+   - **regime** = trend (up / down / range) × volatility (hi / lo)
+2. **Runs a library of 5 deterministic strategies**, each giving BUY, SELL or nothing:
+   - trend pullback
+   - 20-bar breakout (not against the D1 trend)
+   - mean reversion (only without a trend)
+   - H1 momentum
+   - round-number break
+
+   The 3-AI vote is the 6th "arm".
+3. **Reinforcement learning, a contextual bandit:** Thompson sampling picks the arm with the best *sampled* edge **for the current regime**, or stays flat.
+   - It starts from a skeptical prior (edge ~ N(0, 0.1²) R), and each arm's all-regime record is the prior for each regime.
+   - So it explores while it knows little, moves toward what works regime by regime, and drops proven losers.
+4. **Machine learning, a meta-model:** a ridge regression predicts each candidate's **net R after costs** from its context: trend, momentum, volatility, regime, and the AIs' probabilities and agreement. It acts only after 150 graded samples and refits every 25 new ones, on outcomes already known at the time (walk-forward).
+5. **LLMs:** the 3 AIs are an arm, a source of features (their probabilities and agreement feed the meta-model), and researchers that propose challengers.
+
+**Learning without fooling itself:**
+- Every arm, the bandit's pick and the meta-model's pick are recorded **before** the outcome, then graded like everything else: net R after costs, in episodes, **per regime**.
+- At first start the bridge enters two challengers: `decision_source=bandit` and `decision_source=meta`. They are tested **forward-only against the AI vote**.
+- If one wins with the multiplicity-corrected margin, it becomes the champion. Live trades are then picked by the bandit or meta-model, and the AI vote becomes one input among several.
+- While the bandit is still unsure (P(edge > 0) < 0.8) it trades at half size.
+- `--scores` → ADAPTIVE LAYER shows each arm by regime.
+
+**Why a bandit and not deep reinforcement learning?** A few hundred independent trades a year is far too little data for deep RL on price, which overfits and rarely survives live trading. A contextual bandit is the kind of RL that fits this amount of data.
+
 ### Champion / challenger: the system improves itself, safely
 Like a code workflow where agents propose changes and the better one is merged into main:
 - **Champion** = the live decision settings (main).

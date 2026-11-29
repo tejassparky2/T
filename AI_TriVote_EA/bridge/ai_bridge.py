@@ -769,6 +769,8 @@ SOURCES: the URLs you used, comma separated
 
     async def run(self):
         self.log_versions()
+        for cid in self.brain.seed_adaptive_challengers():     # RL bandit + ML meta-model vs the AI vote, shadow
+            log.info("Adaptive challenger %s added (forward-only test against the champion)", cid)
         self.heartbeat_task = asyncio.create_task(self.heartbeat_loop())
         while True:
             try:

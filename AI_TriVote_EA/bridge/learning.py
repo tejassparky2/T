@@ -132,6 +132,12 @@ DEFAULT_LEARNING = {
     "challenger_min_diff": 20,   # requests where challenger and champion disagree, at least
     "challenger_alpha": 0.05,    # one-sided, divided by the number of challengers ever tried
     "challenger_retire_t": -2.0, # retired early when clearly worse
+    # ---- adaptive layer (adaptive.py): strategy library + contextual bandit + meta-model, shadow first
+    "seed_adaptive_challengers": True,   # bridge adds "decision_source=bandit/meta" challengers once
+    "meta_min_samples": 150,     # graded candidate samples before the meta-model acts
+    "meta_l2": 20.0,
+    "meta_margin": 0.05,         # predicted net R a candidate must clear
+    "explore_mult": 0.5,         # live size when the bandit's pick is still uncertain (P(edge>0) < 0.8)
 }
 
 STRAT_NAME_RE = re.compile(r"[^a-z0-9_]+")
@@ -236,12 +242,15 @@ POLICY_MENU = {
     "skip_unproven_only": ("bool", None, None, "skip trades that cite only unproven strategies"),
     "sl_atr": ("float", 1.0, 3.0, "fixed stop in ATR instead of the AIs' levels (0 = AI levels)"),
     "tp_atr": ("float", 1.0, 6.0, "fixed target in ATR (0 = AI levels / EA default)"),
+    "decision_source": ("choice", ("vote", "bandit", "meta"),
+                        None, "who picks the trade: the 3-AI vote, the RL bandit over all strategies, or the ML meta-model"),
 }
 
 
 def default_policy(min_votes: int = 2) -> dict:
     return {"min_votes": min_votes, "allow_lone": False, "trend_filter": "off", "max_spread_atr": 0.0,
-            "min_prob_edge": 0.0, "block_server_hours": [], "skip_unproven_only": False, "sl_atr": 0.0, "tp_atr": 0.0}
+            "min_prob_edge": 0.0, "block_server_hours": [], "skip_unproven_only": False, "sl_atr": 0.0, "tp_atr": 0.0,
+            "decision_source": "vote"}
 
 
 def _coerce(key: str, v):
@@ -291,20 +300,27 @@ def validate_policy(raw: dict) -> dict:
 def policy_side(p: dict, rec: dict, unproven: set) -> tuple[str | None, str]:
     """The decision rule shared by live trading and challenger evaluation. Returns (side or None, why not)."""
     votes = rec.get("votes") or {}
-    if len(votes) < 2:
-        return None, "fewer than 2 valid active AIs"
-    n = {s: sum(d == s for d in votes.values()) for s in ("BUY", "SELL")}
-    need = max(2, min(int(p.get("min_votes", 2)), len(votes)))
-    side = None
-    for s, o in (("BUY", "SELL"), ("SELL", "BUY")):
-        if n[s] >= need and n[s] > n[o]:
-            side = s
-    if not side and p.get("allow_lone"):
+    src = p.get("decision_source", "vote")
+    if src != "vote":                          # the RL bandit or the ML meta-model picks among all strategies
+        pick = rec.get(src) or {}
+        side = pick.get("side")
+        if not side:
+            return None, f"{src} chose to stay flat"
+    else:
+        if len(votes) < 2:
+            return None, "fewer than 2 valid active AIs"
+        n = {s: sum(d == s for d in votes.values()) for s in ("BUY", "SELL")}
+        need = max(2, min(int(p.get("min_votes", 2)), len(votes)))
+        side = None
         for s, o in (("BUY", "SELL"), ("SELL", "BUY")):
-            if n[s] == 1 and n[o] == 0:
+            if n[s] >= need and n[s] > n[o]:
                 side = s
-    if not side:
-        return None, f"no majority (BUY {n['BUY']} SELL {n['SELL']} of {len(votes)}, need {need})"
+        if not side and p.get("allow_lone"):
+            for s, o in (("BUY", "SELL"), ("SELL", "BUY")):
+                if n[s] == 1 and n[o] == 0:
+                    side = s
+        if not side:
+            return None, f"no majority (BUY {n['BUY']} SELL {n['SELL']} of {len(votes)}, need {need})"
     if p.get("trend_filter") == "with_d1" and rec.get("trend") and rec["trend"] != side:
         return None, f"{side} against the D1 trend (champion trend filter)"
     atr = float(rec.get("atr") or 0)
@@ -535,6 +551,8 @@ class Brain:
         self.ledger = Ledger(self.state_dir / "ledger.jsonl")
         self._cache = None
         self.events: list[str] = []          # champion/challenger changes for the bridge to log
+        self._market_dir: Path | None = None
+        self._meta = {"n": -1, "w": None}
         if not any(e["t"] == "strategy" for e in self.ledger.entries):
             for name, desc in SEED_STRATEGIES.items():
                 self.ledger.append("strategy", name=name, action="add", desc=desc, by="seed",
@@ -629,6 +647,10 @@ class Brain:
                                             "reason": e.get("reason", ""), "ts": e["ts"], "status": "active"}
                 elif e["id"] in challengers:
                     challengers[e["id"]].update(status=e.get("status", "retired"), note=e.get("reason", ""))
+            elif t == "features":
+                rq(e.get("req", "")).update(regime=e.get("regime", ""), feats=e.get("feats") or {},
+                                            strat=e.get("strat") or {}, vote=e.get("vote"), ai=e.get("ai") or {},
+                                            bandit=e.get("bandit") or {}, meta=e.get("meta") or {})
             elif t == "champion":
                 champion = dict(e["params"])
                 champion_hist.append({"ts": e["ts"], "params": champion, "from": e.get("from", ""),
@@ -641,7 +663,9 @@ class Brain:
                     spreads.setdefault((p["symbol"], hour), []).append(float(p.get("spread", 0)))
                     rq(p.get("req", "")).update(ts=e["ts"], time=int(p.get("server_time", 0)), symbol=p["symbol"],
                                                 spread=float(p.get("spread", 0)), atr=float(p.get("atr", 0) or 0),
-                                                sl_atr=float(p.get("sl_atr", 1.5)), tp_atr=float(p.get("tp_atr", 3.0)))
+                                                sl_atr=float(p.get("sl_atr", 1.5)), tp_atr=float(p.get("tp_atr", 3.0)),
+                                                bs=int(p.get("bar_seconds", 900)),
+                                                hb=int(p.get("horizon_bars") or c["horizon_bars"]))
                     continue
                 if p["ai"] == "_trend":
                     rq(p.get("req", ""))["trend"] = p["decision"]
@@ -749,7 +773,39 @@ class Brain:
         for ep in build_episodes(per_combo):
             combos.setdefault(ep["key"][0], []).append(ep["value"])
 
+        # ---- adaptive layer: every strategy arm (and the bandit / meta picks) graded per request and regime
+        arm_items, armreg_items, src_items = [], [], []
+        for r in requests.values():
+            if not r.get("out") or "strat" not in r:
+                continue
+            st0 = int(r.get("time", 0))
+            en = st0 + int(r.get("hb", c["horizon_bars"])) * int(r.get("bs", 900))
+            arms_now = dict(r["strat"])
+            if r.get("vote"):
+                arms_now["ai_vote"] = r["vote"]
+            for arm, side in arms_now.items():
+                sc = self._side_score(r, side)
+                if sc is not None:
+                    ck = cluster_key(r.get("symbol", ""), side)
+                    arm_items.append(((arm, ck), st0, en, sc))
+                    armreg_items.append(((arm, r.get("regime", ""), ck), st0, en, sc))
+            for src in ("bandit", "meta"):
+                side = (r.get(src) or {}).get("side")
+                sc = self._side_score(r, side) if side else None
+                if sc is not None:
+                    src_items.append(((src, cluster_key(r.get("symbol", ""), side)), st0, en, sc))
+        arms: dict[str, list] = {}
+        for ep in build_episodes(arm_items):
+            arms.setdefault(ep["key"][0], []).append(ep["value"])
+        arms_reg: dict[tuple, list] = {}
+        for ep in build_episodes(armreg_items):
+            arms_reg.setdefault(ep["key"][:2], []).append(ep["value"])
+        src_streams: dict[str, list] = {}
+        for ep in build_episodes(src_items):
+            src_streams.setdefault(ep["key"][0], []).append(ep["value"])
+
         self._cache = {
+            "arms": arms, "arms_reg": arms_reg, "src_streams": src_streams,
             "ai": ai, "strategies": strategies, "combos": combos, "symbols": symbols, "by_model": by_model,
             "pending": {k: v for k, v in preds.items() if "graded" not in v and v["decision"] != "ERROR"},
             "pending_bias": {k: v for k, v in biases.items() if "graded" not in v},
@@ -1014,6 +1070,8 @@ class Brain:
         """answers: {ai: {"decision","confidence","sl","tp","strategies","probs","model",...}}
         Stored BEFORE any outcome is known. Baselines, the both-direction reference and H1 shadows too."""
         c = self.cfg
+        if market_dir is not None:
+            self._market_dir = Path(market_dir)
         bid, ask = float(req.get("bid", 0)), float(req.get("ask", 0))
         atr, atr_h1 = float(req.get("atr", 0) or 0), float(req.get("atr_h1", 0) or 0)
         known = self.strategy_table()
@@ -1228,7 +1286,8 @@ class Brain:
 
     # ---------------------------------------------------------------- decision (equal weights by default)
     def decide(self, req: dict, answers: dict[str, dict], record: bool = True) -> dict:
-        d = self._decide(req, answers)
+        view = self.adaptive_view(req, answers, record) if record else None
+        d = self._decide(req, answers, view)
         if record:
             self._append("decision", req=req.get("id", ""), symbol=req.get("symbol", ""), decision=d["decision"],
                          mode=d.get("mode", "normal"))
@@ -1280,7 +1339,7 @@ class Brain:
             return f"spread {spread:.6g} > {c['spread_median_mult']:g}x the {hour:02d}h median {med:.6g}"
         return ""
 
-    def _decide(self, req: dict, answers: dict[str, dict]) -> dict:
+    def _decide(self, req: dict, answers: dict[str, dict], view: dict | None = None) -> dict:
         c = self.cfg
         board = self.board()
         table = self.strategy_table()
@@ -1294,10 +1353,12 @@ class Brain:
                "strats": {a: answers[a].get("strategies", []) for a in active},
                "trend": self.stats()["votes"].get("_trend", {}).get(req.get("id", "")),
                "spread": float(req.get("ask", 0)) - float(req.get("bid", 0)), "atr": float(req.get("atr", 0) or 0),
-               "time": int(float(req.get("server_time", 0) or 0))}
+               "time": int(float(req.get("server_time", 0) or 0)),
+               "bandit": (view or {}).get("bandit") or {}, "meta": (view or {}).get("meta") or {}}
         side_w = {s: sum(board[a]["weight"] for a in active if answers[a]["decision"] == s) for s in ("BUY", "SELL")}
         side, why = policy_side(champ, rec, {n for n, s in table.items() if s["status"] == "unproven"})
-        if side and c["weighting"] != "equal" and side_w[side] <= side_w["SELL" if side == "BUY" else "BUY"]:
+        if side and champ["decision_source"] == "vote" and c["weighting"] != "equal" and \
+                side_w[side] <= side_w["SELL" if side == "BUY" else "BUY"]:
             side, why = None, "weighted vote does not support the majority"
         mode = "normal"
         dry = self.drought()
@@ -1314,7 +1375,7 @@ class Brain:
         entry = float(req["ask"] if side == "BUY" else req["bid"])
         wsum = sum(board[a]["weight"] for a in agree) or 1.0
         sl = tp = 0.0
-        if champ.get("sl_atr") or champ.get("tp_atr"):        # champion uses fixed geometry
+        if champ.get("sl_atr") or champ.get("tp_atr") or not agree:   # fixed geometry (or no AI levels to use)
             sl, tp = normalize_levels(side, entry, 0, 0, float(req.get("atr", 0)),
                                       champ.get("sl_atr") or float(req.get("sl_atr", 1.5)),
                                       champ.get("tp_atr") or float(req.get("tp_atr", 3.0)))
@@ -1335,16 +1396,26 @@ class Brain:
         if cited and all(table[s]["status"] == "unproven" for s in cited):
             mult = min(mult, c["unproven_mult"])
             notes.append("only unproven strategies cited")
-        if all(answers[a].get("urls") for a in agree) and \
+        if agree and all(answers[a].get("urls") for a in agree) and \
                 self.stats()["last_dec"].get(req.get("symbol", ""), "NONE") not in ("BUY", "SELL"):
             mult *= c["web_flip_mult"]
             notes.append("web-driven flip from flat")
         if mode == "drought":
             mult = min(mult, c["drought_risk_mult"])
+        src = champ["decision_source"]
+        if src == "bandit" and float(rec["bandit"].get("p_edge", 0)) < 0.8:
+            mult = min(mult, c["explore_mult"])
+            notes.append(f"bandit exploring ({rec['bandit'].get('arm')})")
+        elif src == "meta" and float(rec["meta"].get("pred", 0)) < 0.15:
+            mult = min(mult, c["explore_mult"])
+            notes.append("meta-model edge small")
         mult = clamp(mult, 0.1, hi)
         digits = int(float(req.get("digits", 5)))
         reason = f"{side} {len(agree)}/{len(active)} (equal weights)" if c["weighting"] == "equal" else \
             f"{side} {len(agree)}/{len(active)} weight {side_w[side]:.2f}"
+        if champ["decision_source"] != "vote":
+            pick = rec[champ["decision_source"]]
+            reason = f"{side} by {champ['decision_source']} ({pick.get('arm')}, regime {(view or {}).get('regime')})"
         if mode == "drought":
             reason = f"DROUGHT slice after {dry} no-trade decisions: {side} by " + ", ".join(agree)
         if used:
@@ -1371,18 +1442,110 @@ class Brain:
                 out.add((float(p.get("sl_atr") or 1.5), float(p.get("tp_atr") or 3.0)))
         return out
 
-    def policy_score(self, p: dict, rec: dict, unproven: set) -> float | None:
-        """Net decision score of policy p on one logged request (None = outcome for its geometry unknown)."""
-        side, _ = policy_side(p, rec, unproven)
-        if not side:
-            return 0.0
-        out = rec["out"].get(geo_key(p, rec))
+    def _side_score(self, rec: dict, side: str, p: dict | None = None) -> float | None:
+        """Net decision score of taking `side` on a logged request (geometry from p, else the request default)."""
+        p = p or {}
+        out = (rec.get("out") or {}).get(geo_key(p, rec))
         if out is None:
             return None
         sl_m = float(p.get("sl_atr") or rec.get("sl_atr") or 1.5)
         risk = sl_m * float(rec.get("atr") or 0)
         cost = self.cost_price({"symbol": rec.get("symbol", ""), "atr": rec.get("atr", 0)}) / risk if risk > 0 else 0.0
         return (out[0] if side == "BUY" else out[1]) - cost - self.cfg["tau_r"]
+
+    def policy_score(self, p: dict, rec: dict, unproven: set) -> float | None:
+        """Net decision score of policy p on one logged request (None = outcome for its geometry unknown)."""
+        side, _ = policy_side(p, rec, unproven)
+        if not side:
+            return 0.0
+        return self._side_score(rec, side, p)
+
+    # ---------------------------------------------------------------- adaptive layer (adaptive.py)
+    def meta_samples(self) -> list[tuple[list[float], float]]:
+        """(candidate vector, net R) for every graded request with features: the meta-model's training set.
+        Only outcomes already known are here, so a fit made now is walk-forward by construction."""
+        import adaptive as A
+        out = []
+        for r in self.stats()["requests"].values():
+            if not r.get("out") or "strat" not in r or not r.get("feats"):
+                continue
+            arms_now = dict(r["strat"])
+            if r.get("vote"):
+                arms_now["ai_vote"] = r["vote"]
+            for arm, side in arms_now.items():
+                y = self._side_score(r, side)
+                if y is not None:
+                    out.append((A.candidate_vector(r["feats"], arm, side, r.get("ai") or {}), y))
+        return out
+
+    def meta_weights(self) -> list[float] | None:
+        import adaptive as A
+        samples = self.meta_samples()
+        if len(samples) < self.cfg["meta_min_samples"]:
+            return None
+        if len(samples) - self._meta["n"] >= 25 or self._meta["w"] is None:   # refit every 25 new samples
+            self._meta = {"n": len(samples), "w": A.fit_ridge(samples, self.cfg["meta_l2"])}
+        return self._meta["w"]
+
+    def adaptive_view(self, req: dict, answers: dict[str, dict], record: bool = True) -> dict | None:
+        """Features, regime, strategy signals, AI vote, the bandit's and the meta-model's picks - recorded in the
+        ledger BEFORE the outcome exists (so they are graded forward like everything else)."""
+        import adaptive as A
+        if self._market_dir is None:
+            return None
+        key = req.get("market_key") or file_key(req.get("symbol", ""))
+        h1 = read_bars(self._market_dir / f"{key}_H1.csv")
+        d1 = read_bars(self._market_dir / f"{key}_D1.csv")
+        f = A.compute_features(h1, d1, (int(float(req.get("server_time", 0) or 0)) // 3600) % 24,
+                               int(float(req.get("digits", 5) or 5)), req.get("symbol", ""))
+        if not f:
+            return None
+        regime = A.regime_of(f)
+        strat = A.strategy_signals(f)
+        valid = {a: x for a, x in answers.items() if a in self.ais and x.get("decision") != "ERROR"}
+        vote, _ = policy_side(default_policy(self.cfg["min_votes"]),
+                              {"votes": {a: x["decision"] for a, x in valid.items()}}, set())
+        edges = [x["probs"]["up"] - x["probs"]["down"] for x in valid.values() if x.get("probs")]
+        ai = {"edge": round(mean(edges), 4), "buy": sum(x["decision"] == "BUY" for x in valid.values()),
+              "sell": sum(x["decision"] == "SELL" for x in valid.values())}
+        cands = dict(strat)
+        if vote:
+            cands["ai_vote"] = vote
+        st = self.stats()
+        bandit = A.bandit_choice(str(req.get("id", "")), cands, regime, st["arms_reg"], st["arms"],
+                                 self.cfg["prior_sd"], self.cfg["sd_floor"])
+        meta = A.meta_choice(self.meta_weights(), f, cands, ai, self.cfg["meta_margin"])
+        view = {"regime": regime, "feats": {k: v for k, v in f.items() if not k.startswith("_")}, "strat": strat,
+                "vote": vote, "ai": ai, "bandit": bandit, "meta": meta}
+        if record:
+            self._append("features", req=req.get("id", ""), symbol=req.get("symbol", ""), **view)
+        return view
+
+    def seed_adaptive_challengers(self) -> list[str]:
+        """Once: put the RL bandit and the ML meta-model up as challengers to the AI vote (shadow, forward-only)."""
+        if not self.cfg["seed_adaptive_challengers"] or \
+                any("decision_source" in ch["params"] for ch in self.stats()["challengers"].values()):
+            return []
+        out = []
+        for src, why in (("bandit", "RL contextual bandit over the strategy library + AI vote, per regime"),
+                         ("meta", "ML meta-model: predicted net R per candidate from regime, trend and AI probabilities")):
+            cid = self.add_challenger({"decision_source": src}, by="system", reason=why)
+            if cid:
+                out.append(cid)
+        return out
+
+    def arms_table(self) -> dict[str, dict]:
+        st = self.stats()
+        out = {}
+        for arm, vals in sorted(st["arms"].items()):
+            s_ = self._summ(vals)
+            regs = {reg: round(mean(v), 3) for (a, reg), v in st["arms_reg"].items() if a == arm}
+            out[arm] = {"episodes": s_["n"], "net_r": round(s_["mean"], 3), "p_edge": round(s_["p_pos"], 3),
+                        "by_regime": regs}
+        for src in ("bandit", "meta"):
+            s_ = self._summ(st["src_streams"].get(src, []))
+            out[f"_{src}"] = {"episodes": s_["n"], "net_r": round(s_["mean"], 3), "p_edge": round(s_["p_pos"], 3)}
+        return out
 
     def evaluate_challenger(self, cid: str) -> dict:
         """Forward-only, paired with the champion on the same requests; daily sums of the difference."""
@@ -1544,6 +1707,13 @@ class Brain:
         out.append("SPLITS (per call, overlapping - indicative only)")
         for name, rows in self.splits().items():
             out.append(f"  {name:10s} " + "; ".join(f"{k}: {v}" for k, v in sorted(rows.items())))
+        out.append("ADAPTIVE LAYER (each strategy arm, the RL bandit and the ML meta-model, graded per request; "
+                   "net R per episode by regime)")
+        for arm, v in self.arms_table().items():
+            out.append(f"  {arm:16s} {v['episodes']:4d} ep  net {v['net_r']:+.3f}R  P(edge>0) {v['p_edge']:.2f}"
+                       + (f"  regimes {v['by_regime']}" if v.get("by_regime") else ""))
+        out.append(f"  meta-model: {len(self.meta_samples())} training samples, "
+                   f"{'active' if self.meta_weights() else 'waiting for ' + str(self.cfg['meta_min_samples'])}")
         live = [p for p in self.stats()["graded"] if p[0]["ai"] == "_live"]
         if live:
             out.append(f"LIVE FILLS: {len(live)} graded, average slippage {mean(p[0].get('slip_r', 0) for p in live):+.3f}R")

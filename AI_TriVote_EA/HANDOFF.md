@@ -8,7 +8,7 @@ remaining report/notes items (v4), then a champion/challenger system and an own-
 - **Branch:** `ccr-afb9090d-3wj6x6` (based on `main` at `561c289`, the merge of your PR #1). Not merged, no PR opened.
   To pick it up: `git fetch origin ccr-afb9090d-3wj6x6 && git checkout ccr-afb9090d-3wj6x6`
 - **Commits:** v3 = "Implement report P0 + P1 ...", v4 = "Implement remaining report and research-note improvements ...".
-- **Tests:** `cd bridge && python3 -m unittest discover -s tests` passes 67/67. The bridge was also run end to end with
+- **Tests:** `cd bridge && python3 -m unittest discover -s tests` passes 75/75. The bridge was also run end to end with
   fake `codex`/`claude`/`gemini` scripts that mimic each CLI's output format.
 - **EA NOT COMPILED.** There's no MetaEditor in the container. Braces and parentheses balance, and every new function
   is defined and used, but the user must compile with F7 and run it on demo. Do this first if anything breaks.
@@ -150,6 +150,31 @@ HKUDS/AI-Trader is now a social / copy-trading platform for agents (ai4trade.ai)
   - process-group kill on timeout
   - Claude `Read(./**)` only
   - EA: no new entry after a failed opposite close
+
+## v8: adaptive layer (owner: "not a single strategy - an intelligent system with ML, RL and smart LLMs")
+- **`bridge/adaptive.py`** (pure Python):
+  - `compute_features` (H1/D1) and `regime_of` (trend × vol)
+  - `strategy_signals`: 5 deterministic strategies; the AI vote is the 6th arm
+  - `bandit_choice`: contextual Thompson sampling, hierarchical skeptical prior per (arm, regime), reproducible per request
+  - `fit_ridge` / `meta_choice`: ML meta-model predicting net R per candidate from direction-signed features + AI probabilities
+- **learning.py:**
+  - `adaptive_view()` runs inside `decide()` and records a `features` ledger entry (regime, feats, strat, vote, ai, bandit, meta)
+    before the outcome
+  - `stats()` builds `arms`, `arms_reg` and `src_streams` from `_ref` outcomes (episodes, per regime)
+  - `meta_samples` / `meta_weights` (≥ 150 samples, refit every 25)
+  - champion menu `decision_source` (vote / bandit / meta); `policy_side` handles it
+  - live: fixed geometry when no AI levels exist; explore_mult 0.5 while bandit P(edge) < 0.8
+  - `seed_adaptive_challengers()` called once in `Bridge.run()`
+  - analytics ADAPTIVE LAYER
+- **EA:** D1 export 60 → 300 bars (volatility percentile).
+- **Tests:** 75 pass (`tests/test_adaptive.py`: signals, features, bandit learns the better arm per regime and swaps when roles swap,
+  explores without data, avoids losers, ridge recovers a planted +0.4R relationship, end-to-end view → grade → arms, bandit
+  as champion trades strategy signals at exploration size with fixed geometry).
+- **Not done:**
+  - meta-model as a classifier with calibration
+  - bandit sizing beyond the explore/full split
+  - more strategies / per-symbol arms
+  - offline walk-forward pre-training of strategies on years of history (the P3 lab)
 
 ## Judgement calls (check that you agree)
 1. Drought mode stays **off**; if enabled it's a 0.25× slice tracked as `_drought`.

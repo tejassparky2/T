@@ -464,7 +464,7 @@ void ExportMarket(string sym)
    WriteBars(sym, PERIOD_M1, InpExportM1Bars, dir + "_M1.csv");
    WriteBars(sym, PERIOD_M15, InpExportBars, dir + "_M15.csv");
    WriteBars(sym, PERIOD_H1, InpExportBars, dir + "_H1.csv");
-   WriteBars(sym, PERIOD_D1, 60, dir + "_D1.csv");
+   WriteBars(sym, PERIOD_D1, 300, dir + "_D1.csv");       // ~1 year: volatility regime for the adaptive layer
    if(InpTriggerTF != PERIOD_M1 && InpTriggerTF != PERIOD_M15 && InpTriggerTF != PERIOD_H1 && InpTriggerTF != PERIOD_D1)
       WriteBars(sym, InpTriggerTF, InpExportBars, dir + "_" + TFName(InpTriggerTF) + ".csv");
   }
