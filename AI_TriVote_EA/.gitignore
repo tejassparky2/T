@@ -1,0 +1,5 @@
+bridge/config.json
+bridge/chrome_profile/
+bridge/ai_bridge.log
+__pycache__/
+bridge/state/

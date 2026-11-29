@@ -1,0 +1,18 @@
+# MT5 in Docker on ARM64 (Oracle Ampere A1) - community image, experimental.
+# Image source: https://github.com/zidanomar/MetaTrader5-Docker  (Box64 + Wine 10 on arm64)
+# Started by setup_docker_arm.sh. MT5 desktop in your browser: http://localhost:3000 (through an SSH tunnel)
+services:
+  mt5:
+    build: ./src
+    image: mt5-arm:local
+    container_name: mt5
+    restart: unless-stopped
+    volumes:
+      - ./config:/config            # MT5 lives in ./config/.wine/drive_c/Program Files/MetaTrader 5
+    ports:
+      - "127.0.0.1:3000:3000"       # web desktop, only reachable through SSH tunnel
+    environment:
+      - PUID=${PUID:-1000}          # same user id as the bridge, so both can write AIBridge files
+      - PGID=${PGID:-1000}
+      - CUSTOM_USER=${MT5_WEB_USER:-trader}
+      - PASSWORD=${MT5_WEB_PASSWORD:-change-me}
