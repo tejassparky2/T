@@ -78,6 +78,9 @@ DEFAULT_CONFIG: dict = {
     "state_dir": str(HERE / "state"),
     "poll_seconds": 2,
     "heartbeat_seconds": 15,                          # EA halts new entries when this file goes stale
+    # a CLI that hits a usage/rate limit is paused instead of being called (and failing) on every request;
+    # the pause doubles on repeated limits up to the max, and resets after a success
+    "cooldown": {"limit_minutes": 30, "max_minutes": 240, "error_minutes": 5, "errors_before_pause": 3},
     "answer_timeout_seconds": 420,
     "max_request_age_seconds": 900,
     "web_access": {"trades": True, "research": True, "allowed_domains": DEFAULT_ALLOWED_DOMAINS,
@@ -103,6 +106,8 @@ SL_RE = re.compile(r"STOP[_\s]*LOSS\s*[:\-]\s*\**\s*([0-9]+(?:[.,][0-9]+)?)", re
 TP_RE = re.compile(r"TAKE[_\s]*PROFIT\s*[:\-]\s*\**\s*([0-9]+(?:[.,][0-9]+)?)", re.I)
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 CODEX_MODEL_RE = re.compile(r"^\s*model\s*:\s*(\S+)", re.I | re.M)
+LIMIT_RE = re.compile(r"\b429\b|rate.?limit|quota|resource.?exhausted|usage.?limit|too many requests|capacity|"
+                      r"limit reached", re.I)
 
 
 # --------------------------------------------------------------------------------------------
@@ -113,7 +118,7 @@ def load_config() -> dict:
             user = json.load(f)
         for name, override in (user.pop("providers", None) or {}).items():
             cfg["providers"].setdefault(name, {}).update(override)
-        for k in ("web_access", "research", "watchlist", "learning", "prompt"):
+        for k in ("web_access", "research", "watchlist", "learning", "prompt", "cooldown"):
             if isinstance(user.get(k), dict):
                 cfg[k].update(user.pop(k))
         cfg.update(user)
@@ -354,11 +359,34 @@ class Bridge:
         self.heartbeat_task: asyncio.Task | None = None
         self.last_housekeeping = 0.0
         self.last_alerts: dict[str, float] = {}
+        self.pause: dict[str, dict] = {}      # provider -> {"until": ts, "minutes": last pause, "errors": n}
         self.usage_path = self.state / "usage.json"
         try:
             self.usage = json.loads(self.usage_path.read_text())
         except (OSError, ValueError):
             self.usage = {}
+
+    def paused(self, name: str) -> float:
+        """Seconds left on this provider's pause (0 = callable)."""
+        return max(0.0, self.pause.get(name, {}).get("until", 0.0) - time.time())
+
+    def note_result(self, name: str, error: str = ""):
+        """Success resets the pause; a usage/rate limit pauses the provider (doubling); repeated errors pause briefly."""
+        cd = self.cfg["cooldown"]
+        st = self.pause.setdefault(name, {"until": 0.0, "minutes": 0.0, "errors": 0})
+        if not error:
+            st.update(minutes=0.0, errors=0)
+            return
+        if LIMIT_RE.search(error):
+            mins = min(max(st["minutes"] * 2, cd["limit_minutes"]), cd["max_minutes"])
+            st.update(until=time.time() + mins * 60, minutes=mins, errors=0)
+            log.warning("%s hit a usage/rate limit - paused for %d min (votes abstain meanwhile)", name, mins)
+            return
+        st["errors"] += 1
+        if st["errors"] >= cd["errors_before_pause"]:
+            st.update(until=time.time() + cd["error_minutes"] * 60, errors=0)
+            log.warning("%s failed %d times in a row - paused for %d min", name, cd["errors_before_pause"],
+                        cd["error_minutes"])
 
     def budget_ok(self, name: str) -> bool:
         """Count a call against the provider's daily budget; False = budget exhausted (call is skipped)."""
@@ -385,15 +413,22 @@ class Bridge:
         """{ai: (text, error, model)}"""
         async def one(name, spec):
             p = prompts[name] if isinstance(prompts, dict) else prompts
+            fb = spec.get("fallback")
+            if self.paused(name) and not fb:
+                return name, ("", f"paused after a usage limit ({self.paused(name) / 60:.0f} min left)", "")
             if not self.budget_ok(name):
                 log.warning("%s: daily call budget reached - abstaining", name)
                 return name, ("", "daily call budget reached", "")
             try:
+                if self.paused(name):                       # primary paused: go straight to the fallback
+                    raise RuntimeError("primary paused after a usage limit")
                 text, model = await run_cli(name, spec, workdir, p, images, timeout, web, self.domains)
+                self.note_result(name)
                 return name, (text, "", model)
             except Exception as e:
-                log.error("%s failed: %s", name, e)
-                fb = spec.get("fallback")
+                if not self.paused(name):
+                    log.error("%s failed: %s", name, e)
+                    self.note_result(name, str(e))
                 if not fb:
                     return name, ("", str(e), "")
                 try:
@@ -732,6 +767,50 @@ SOURCES: the URLs you used, comma separated
 
 
 # --------------------------------------------------------------------------------------------
+def export_csv(brain, out: Path) -> dict[str, int]:
+    """Flat tables from the ledger: every graded call with its score, every request with all votes and the
+    outcome of both directions, decisions, challengers. Everything is recomputed from the verified ledger."""
+    import csv
+    out.mkdir(parents=True, exist_ok=True)
+    st = brain.stats()
+    counts = {}
+
+    def write(name, header, rows):
+        with open(out / name, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(header)
+            w.writerows(rows)
+        counts[name] = len(rows)
+
+    rows = []
+    for p, g, score in st["graded"]:
+        pr = p.get("probs") or {}
+        rows.append([p.get("req", ""), p["ai"], p.get("model", ""), p["symbol"], p.get("tf", "M15"),
+                     p.get("server_time", ""), p.get("t0", ""), p["decision"], p.get("confidence", ""),
+                     pr.get("up", ""), pr.get("down", ""), pr.get("neither", ""), "+".join(p.get("strategies", [])),
+                     p.get("variant", ""), p.get("feedback", ""), g.get("outcome", ""), g.get("r", ""),
+                     round(score, 4), g.get("first", ""), len(p.get("urls", []) or [])])
+    write("calls.csv", ["request", "ai", "model", "symbol", "tf", "server_time", "answer_time", "decision",
+                        "confidence", "p_up", "p_down", "p_neither", "strategies", "variant", "feedback",
+                        "outcome", "r_gross", "score_net", "first_touch", "urls"], rows)
+    ais = brain.ais
+    rows = []
+    for rid, r in st["requests"].items():
+        ref = st["refs"].get(rid, {})
+        rows.append([rid, r.get("symbol", ""), r.get("time", ""), r.get("spread", ""), r.get("atr", ""),
+                     r.get("trend") or ""] + [r["votes"].get(a, "") for a in ais] +
+                    [round(ref["rb"], 4) if ref else "", round(ref["rs"], 4) if ref else "", ref.get("first", "")])
+    write("requests.csv", ["request", "symbol", "server_time", "spread", "atr", "d1_trend"] +
+          [f"vote_{a}" for a in ais] + ["score_if_buy", "score_if_sell", "first_touch"], rows)
+    rows = [[e.get("req", ""), e.get("symbol", ""), e["decision"], e.get("mode", ""), e["ts"]]
+            for e in brain.ledger.entries if e["t"] == "decision"]
+    write("decisions.csv", ["request", "symbol", "decision", "mode", "ledger_ts"], rows)
+    rows = [[k, v["status"], json.dumps(v["params"]), v["by"], v.get("reason", ""), v.get("note", ""), v["ts"]]
+            for k, v in st["challengers"].items()]
+    write("challengers.csv", ["id", "status", "params", "by", "reason", "result", "ledger_ts"], rows)
+    return counts
+
+
 def cli_versions(providers: dict) -> dict:
     import subprocess
     out = {}
@@ -775,6 +854,7 @@ async def main():
     ap.add_argument("--verify", action="store_true", help="verify the points ledger hash chain")
     ap.add_argument("--research-now", action="store_true", help="run today's daily research now and exit")
     ap.add_argument("--champion", action="store_true", help="show champion settings, challengers and history")
+    ap.add_argument("--export", metavar="DIR", help="export the ledger as CSV tables for Excel / pandas")
     ap.add_argument("--challenge", metavar="JSON", help='add a challenger, e.g. \'{"min_votes": 3}\'')
     ap.add_argument("--promote", metavar="ID", help="promote a challenger to champion now")
     ap.add_argument("--retire", metavar="ID", help="retire a challenger")
@@ -803,6 +883,10 @@ async def main():
         print(f"Ledger OK: {len(bridge.brain.ledger.entries)} entries, head {bridge.brain.ledger.last_hash[:16]}")
         return
     b = bridge.brain
+    if args.export:
+        for name, n in export_csv(b, Path(args.export)).items():
+            print(f"  {name}: {n} rows")
+        return
     if args.challenge:
         cid = b.add_challenger(json.loads(args.challenge), by="human", reason="added by hand")
         print(f"Added challenger {cid}" if cid else "Not added (invalid, same as champion/another challenger, or "

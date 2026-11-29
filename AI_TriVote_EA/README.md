@@ -308,6 +308,16 @@ Trade prompts contain **no** scoreboard, rivals' results, PASSIVE flags, drought
 - **Daily call budget** per provider (`providers.<ai>.daily_budget`). When it's exhausted the AI abstains, instead of burning quota mid-session.
 - **Fallback** per provider (`providers.<ai>.fallback`), tried once when a call fails. For example the same CLI with an API key: `{"env": {"ANTHROPIC_API_KEY": "..."}}`. Fallback answers are marked `(fallback)` in the model field.
 - `@` is stripped from Gemini prompts, because Gemini `-p` reads `@word` as a file.
+- **Pause on usage limits** (idea from HKUDS/AI-Trader's price fetcher):
+  - a CLI that reports a usage or rate limit (429, quota, capacity, …) is paused for 30 min instead of being called and failing on every request
+  - repeated limits double the pause, up to 4 h; a success resets it
+  - 3 plain errors in a row pause it for 5 min
+  - while paused the AI abstains, or its `fallback` answers directly
+- **CSV export:** `python3 ai_bridge.py --export out/` writes four tables from the verified ledger, for Excel or pandas:
+  - `calls.csv`: every graded call, with model, probabilities, score and variant
+  - `requests.csv`: every request, with all votes and the score of a BUY and of a SELL
+  - `decisions.csv`
+  - `challengers.csv`
 - **Alerts** (bridge log and EA chart, never the AIs):
   - persistent HOLD
   - a CLI failing ≥ 30% of recent calls
@@ -418,6 +428,7 @@ The EA reuses its 4 helper charts for every symbol, switching symbols as it goes
 | `watchlist.max_symbols` / `.votes_needed` | Watchlist size limit (4) and votes needed to change it (2) |
 | `learning.*` | Scoring settings, see `DEFAULT_LEARNING` in `learning.py`. Main ones: `tau_r` (0.04), `commission_atr` (0.05), `commission_price` ({}), `prob_k_atr` (1.5), `weighting` ("equal"), `bench_min_episodes` (100), `promote_min_episodes` (30), `max_probation` (3), `cusum_h` (30), `drought_decisions` (0 = off). `max_risk_mult` is capped at 1.0 in code. |
 | `answer_timeout_seconds` | Max time per AI per request (420) |
+| `cooldown.*` | Pause after a usage limit: `limit_minutes` 30 (doubling up to `max_minutes` 240), `error_minutes` 5 after `errors_before_pause` 3 failures |
 | `providers.<ai>.daily_budget` | Max calls per UTC day (0 = unlimited); beyond it the AI abstains |
 | `providers.<ai>.fallback` | Overrides tried once when a call fails, e.g. `{"env": {"OPENAI_API_KEY": "..."}}` or `{"model": "..."}` |
 | `providers.<ai>.enabled` / `.model` / `.bin` / `.extra_args` | Per-AI settings. Claude defaults to `opus`; Codex and Gemini use their CLI default. Whatever is configured, the model that actually answered is logged. |

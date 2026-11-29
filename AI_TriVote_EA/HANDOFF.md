@@ -8,7 +8,7 @@ remaining report/notes items (v4), then a champion/challenger system and an own-
 - **Branch:** `ccr-afb9090d-3wj6x6` (based on `main` at `561c289`, the merge of your PR #1). Not merged, no PR opened.
   To pick it up: `git fetch origin ccr-afb9090d-3wj6x6 && git checkout ccr-afb9090d-3wj6x6`
 - **Commits:** v3 = "Implement report P0 + P1 ...", v4 = "Implement remaining report and research-note improvements ...".
-- **Tests:** `cd bridge && python3 -m unittest discover -s tests` passes 59/59. The bridge was also run end to end with
+- **Tests:** `cd bridge && python3 -m unittest discover -s tests` passes 63/63. The bridge was also run end to end with
   fake `codex`/`claude`/`gemini` scripts that mimic each CLI's output format.
 - **EA NOT COMPILED.** There's no MetaEditor in the container. Braces and parentheses balance, and every new function
   is defined and used, but the user must compile with F7 and run it on demo. Do this first if anything breaks.
@@ -113,6 +113,26 @@ The user compared this to their 3D-model workflow ("agents propose, the better o
 - **ai_bridge.py:** `--champion`, `--challenge JSON`, `--promote ID`, `--retire ID`, `--revert`; champion events logged as warnings.
 - **Tests:** 59 pass, including full promotion and retirement scenarios over 25 simulated days.
 - **Still my advice to the user:** never show AIs each other's scores or votes. That kills the independence the 2-of-3 vote needs.
+
+## v6: ideas taken from open source (user asked to check HKUDS/AI-Trader and others)
+HKUDS/AI-Trader is now a social / copy-trading platform for agents (ai4trade.ai), not the benchmark from the paper.
+- **Taken:**
+  - provider cooldown with doubling on rate limits (from `service/server/price_fetcher.py`) → `Bridge.paused()` /
+    `note_result()`, config `cooldown.*`; the fallback is used directly while the primary is paused
+  - research-style data export → `--export DIR` (`export_csv`)
+- **Already equivalent in TriVote:**
+  - server-side price guard (it rejects client prices; TriVote takes prices from the EA, never the AI)
+  - stable hash A/B assignment with exposure logging
+  - drawdown limits
+- **Rejected:**
+  - its signal-quality score (keyword heuristics: "because", "risk" → higher score)
+  - "collective intelligence" debate and copy trading (conformity / correlated errors)
+  - its news snapshot from Alpha Vantage NEWS_SENTIMENT + LLM summary: a possible future source for the "structured news"
+    open item, but it needs an API key
+- **Also considered, from memory, not re-checked this session** (Freqtrade "protections"):
+  - CooldownPeriod, StoplossGuard and MaxDrawdown are already covered (cooldown, loss streak + daily stop, drawdown halt)
+  - LowProfitPairs (lock a losing pair) rejected: noise-chasing at these sample sizes
+- **Tests:** 63 pass (`tests/test_bridge.py` added: pause, doubling, reset, fallback-while-paused, export).
 
 ## Judgement calls (check that you agree)
 1. Drought mode stays **off**; if enabled it's a 0.25× slice tracked as `_drought`.
