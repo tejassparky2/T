@@ -30,10 +30,9 @@ MT5 is a Windows program, but MetaQuotes officially supports running it on Linux
 
 **VPS size:** at least 2 vCPU and 4 GB RAM (MT5 under Wine plus 3 CLIs running at once). Ubuntu 22.04 or 24.04.
 
-**The VPS must be x86_64 (AMD/Intel), not ARM.** Check with `uname -m`: it must say `x86_64`. MT5 doesn't run on ARM (`aarch64`) servers such as Oracle's free **Ampere A1** shapes.
+**x86_64 (AMD/Intel) is the supported setup.** Check with `uname -m`. If it says `aarch64` (ARM, e.g. Oracle's free **Ampere A1**), see [ARM / Oracle free tier](#arm--oracle-cloud-free-tier-ampere-a1-experimental) below.
 
 **Oracle Cloud notes:**
-- Pick an AMD shape (`VM.Standard.E4.Flex` / `E5.Flex`), not `A1.Flex`.
 - Don't open port 3389 to the internet. Oracle's Ubuntu images block it by default (`iptables`), and that's good. Connect Remote Desktop through SSH instead:
   `ssh -L 3389:localhost:3389 trader@YOUR_VPS_IP`, then in Remote Desktop connect to `localhost`.
 - Oracle can reclaim idle *Always Free* instances. A paid shape (or a Pay-As-You-Go account) avoids that.
@@ -98,6 +97,41 @@ sudo loginctl enable-linger $USER
 journalctl --user -u ai-bridge -f          # live log
 ```
 MT5 must also be running. Add it to XFCE's *Session and Startup → Application Autostart*, or just keep the Remote Desktop session open: closing the RDP window keeps the session running, logging out doesn't.
+
+---
+
+## ARM / Oracle Cloud free tier (Ampere A1), experimental
+MT5 is an x86 Windows program, so on ARM it needs an emulator. MetaQuotes doesn't support this. These two routes come from the community. **Run on a demo account for a few days before trusting it.**
+
+The AI CLIs and the bridge run natively on ARM, so only MT5 is emulated.
+
+First check: `getconf PAGESIZE` must print `4096`. Oracle's **Canonical Ubuntu** images do; pick that image, not Oracle Linux.
+
+### Option A: MT5 in Docker (try this first)
+Uses [zidanomar/MetaTrader5-Docker](https://github.com/zidanomar/MetaTrader5-Docker). It runs MT5 through Box64 and Wine 10, and Wine is kept on 10 because Wine 11 triggers MT5's "debugger found" check. You use the MT5 desktop **in your browser**, so no xrdp is needed.
+```bash
+cd ~/AI_TriVote_EA/bridge
+bash setup_docker_arm.sh
+```
+- Builds the image, starts MT5 in `~/mt5docker`, installs the AI CLIs, and sets `bridge_dir` for you
+- Open it from your PC: `ssh -L 3000:localhost:3000 ubuntu@YOUR_VPS_IP`, then go to http://localhost:3000. The password is in `~/mt5docker/.env`.
+- The EA goes in `~/mt5docker/config/.wine/drive_c/Program Files/MetaTrader 5/MQL5/Experts/`
+
+### Option B: Hangover (if Docker doesn't work)
+[Hangover](https://github.com/AndreRH/hangover) is Wine for ARM64. It emulates only the Windows program, using the FEX emulator, and ships ready-made Ubuntu packages.
+```bash
+cd ~/AI_TriVote_EA/bridge
+bash setup_oracle_arm.sh        # desktop + xrdp + Hangover + AI CLIs
+```
+Then follow the steps it prints (inside Remote Desktop: create the Wine prefix and run `wine ~/mt5setup.exe`). Start MT5 later with `./start_mt5_arm.sh`. The bridge finds `~/.mt5` by itself.
+
+**What to expect on ARM:** MT5 starts slower and uses more CPU than on x86. Check these before going live:
+- broker login stays connected
+- the 4 helper charts update
+- screenshots appear in `MQL5/Files/AIBridge`
+- the EA can open and close a demo trade
+
+If either route breaks after an MT5 update, the reliable fix is a small x86 VPS.
 
 ---
 

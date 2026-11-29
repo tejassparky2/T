@@ -18,9 +18,10 @@ if [ "$ARCH" != "x86_64" ]; then
   echo "WARNING: this VPS is $ARCH (ARM), not x86_64."
   echo "MetaTrader 5 is an x86 Windows program: Wine cannot run it on ARM and the official"
   echo "MT5 Linux installer will fail. The AI CLIs and the bridge DO work on ARM."
-  echo "Use an x86 (AMD/Intel) VPS for MT5, e.g. an Oracle VM.Standard.E4/E5.Flex shape."
-  read -r -p "Continue anyway (installs everything except a working MT5)? [y/N] " ans
-  [ "${ans,,}" = "y" ] || exit 1
+  echo "For ARM use one of the experimental scripts instead:"
+  echo "  bash setup_docker_arm.sh    (MT5 in Docker, try first)"
+  echo "  bash setup_oracle_arm.sh    (Hangover)"
+  exit 1
 fi
 
 sudo apt update
