@@ -107,8 +107,16 @@ The AI CLIs and the bridge run natively on ARM, so only MT5 is emulated.
 
 First check: `getconf PAGESIZE` must print `4096`. Oracle's **Canonical Ubuntu** images do; pick that image, not Oracle Linux.
 
-### Option A: MT5 in Docker (try this first)
-Uses [zidanomar/MetaTrader5-Docker](https://github.com/zidanomar/MetaTrader5-Docker). It runs MT5 through Box64 and Wine 10, and Wine is kept on 10 because Wine 11 triggers MT5's "debugger found" check. You use the MT5 desktop **in your browser**, so no xrdp is needed.
+### Option A: Hangover (try this first)
+[Hangover](https://github.com/AndreRH/hangover) is Wine for ARM64. It emulates only the Windows program, using the FEX emulator, and ships ready-made Ubuntu packages. It's the only Linux route with a reported MT5 success on an Oracle ARM VPS (one user's blog post).
+```bash
+cd ~/AI_TriVote_EA/bridge
+bash setup_oracle_arm.sh        # desktop + xrdp + Hangover + AI CLIs
+```
+Then follow the steps it prints (inside Remote Desktop: create the Wine prefix and run `wine ~/mt5setup.exe`). Start MT5 later with `./start_mt5_arm.sh`. The bridge finds `~/.mt5` by itself.
+
+### Option B: MT5 in Docker (Box64)
+Uses [zidanomar/MetaTrader5-Docker](https://github.com/zidanomar/MetaTrader5-Docker). It runs MT5 through Box64 and Wine 10, and Wine is kept on 10 because Wine 11 triggers MT5's "debugger found" check. You use the MT5 desktop **in your browser**, so no xrdp is needed. Users have reported Box64 failures with MetaTrader, including a crash on an Oracle Ampere A1, and I found no ARM user reporting this image working, so try Hangover first.
 ```bash
 cd ~/AI_TriVote_EA/bridge
 bash setup_docker_arm.sh
@@ -117,13 +125,7 @@ bash setup_docker_arm.sh
 - Open it from your PC: `ssh -L 3000:localhost:3000 ubuntu@YOUR_VPS_IP`, then go to http://localhost:3000. The password is in `~/mt5docker/.env`.
 - The EA goes in `~/mt5docker/config/.wine/drive_c/Program Files/MetaTrader 5/MQL5/Experts/`
 
-### Option B: Hangover (if Docker doesn't work)
-[Hangover](https://github.com/AndreRH/hangover) is Wine for ARM64. It emulates only the Windows program, using the FEX emulator, and ships ready-made Ubuntu packages.
-```bash
-cd ~/AI_TriVote_EA/bridge
-bash setup_oracle_arm.sh        # desktop + xrdp + Hangover + AI CLIs
-```
-Then follow the steps it prints (inside Remote Desktop: create the Wine prefix and run `wine ~/mt5setup.exe`). Start MT5 later with `./start_mt5_arm.sh`. The bridge finds `~/.mt5` by itself.
+**User reports (as of Nov 2026):** no route has confirmed long-term stability on Oracle ARM. Box64 (used by the Docker image) has the most failure reports: MT5 closing seconds after start, "a debugger has been found", and a crash on Ampere A1. The most success reports come from **Windows 11 ARM** (built-in x64 emulation), but installing Windows on an Oracle A1 server isn't officially supported.
 
 **What to expect on ARM:** MT5 starts slower and uses more CPU than on x86. Check these before going live:
 - broker login stays connected

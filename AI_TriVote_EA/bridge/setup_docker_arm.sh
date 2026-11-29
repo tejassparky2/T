@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AI TriVote - ARM64 (Oracle Ampere A1) setup, OPTION A: MT5 in Docker (Box64 + Wine 10).
+# AI TriVote - ARM64 (Oracle Ampere A1) setup, OPTION B: MT5 in Docker (Box64 + Wine 10).
 # Experimental community route, not supported by MetaQuotes. Test on a demo account first.
 set -euo pipefail
 
@@ -61,6 +61,6 @@ cat <<TXT
  4. Bridge:     cd $DIR && python3 ai_bridge.py --check && python3 ai_bridge.py --test && ./start_bridge.sh
 
  Logs: sudo docker logs -f mt5      Stop: cd $STACK && sudo docker compose down
- If MT5 won't start in Docker, try OPTION B: bash setup_oracle_arm.sh (Hangover)
+ OPTION A (Hangover, try first) is: bash setup_oracle_arm.sh
 =====================================================================
 TXT

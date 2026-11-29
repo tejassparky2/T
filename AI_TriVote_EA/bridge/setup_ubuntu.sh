@@ -19,8 +19,8 @@ if [ "$ARCH" != "x86_64" ]; then
   echo "MetaTrader 5 is an x86 Windows program and the official MT5 Linux installer does not"
   echo "work on ARM. The AI CLIs and the bridge DO work on ARM."
   echo "For ARM use one of the experimental scripts instead:"
-  echo "  bash setup_docker_arm.sh    (MT5 in Docker, try first)"
-  echo "  bash setup_oracle_arm.sh    (Hangover)"
+  echo "  bash setup_oracle_arm.sh    (Hangover, try first)"
+  echo "  bash setup_docker_arm.sh    (MT5 in Docker with Box64)"
   exit 1
 fi
 
