@@ -23,11 +23,12 @@
     "prob_k_atr": 1.5,
     "weighting": "equal",
     "max_risk_mult": 1.0,
-    "drought_decisions": 0
+    "drought_decisions": 0,
+    "shadow_h1": true
   },
   "providers": {
-    "chatgpt": { "enabled": true, "bin": "codex",  "model": "",     "extra_args": ["-c", "model_reasoning_effort=\"high\""] },
-    "claude":  { "enabled": true, "bin": "claude", "model": "opus", "extra_args": [] },
-    "gemini":  { "enabled": true, "bin": "gemini", "model": "",     "extra_args": [] }
+    "chatgpt": { "enabled": true, "bin": "codex",  "model": "",     "extra_args": ["-c", "model_reasoning_effort=\"high\""], "daily_budget": 0 },
+    "claude":  { "enabled": true, "bin": "claude", "model": "opus", "extra_args": [], "daily_budget": 0 },
+    "gemini":  { "enabled": true, "bin": "gemini", "model": "",     "extra_args": [], "daily_budget": 0 }
   }
 }

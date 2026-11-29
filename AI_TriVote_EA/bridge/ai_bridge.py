@@ -16,6 +16,11 @@ What it does
 * The decision is an equal-weight majority (at least 2 agreeing active AIs); response.txt tells the EA
   the side, SL/TP and a risk multiplier that can only REDUCE size (<= 1.0).
 * A heartbeat file (control/heartbeat.txt) lets the EA halt new entries when the bridge stops.
+* Calls are stamped with the moment the answers arrived (graded from then on M1 bars, like the live trade);
+  real fills the EA reports (fill.txt) are graded as the "_live" stream.
+* Reliability: CLI versions logged at startup, optional per-provider daily call budget and fallback
+  (e.g. the same CLI with an API key), prompts saved per AI with a hash in the ledger, alerts for
+  persistent HOLD, failing CLIs, model changes and long no-trade streaks (log + EA chart, never the AIs).
 * Once a day (research.time_utc) all three AIs do web research; they vote to add/remove forex & metals
   symbols and propose / retire strategies, and give a daily bias with a probability.
 
@@ -82,6 +87,8 @@ DEFAULT_CONFIG: dict = {
     "research": {"enabled": True, "time_utc": "06:30", "weekdays_only": True, "timeout_seconds": 1500,
                  "include_account_data": False},      # account data is NEVER sent while research has web on
     "watchlist": {"max_symbols": 4, "votes_needed": 2},
+    # per provider (optional): "daily_budget": max calls per UTC day (0 = unlimited);
+    # "fallback": {...} overrides used once when a call fails, e.g. {"env": {"ANTHROPIC_API_KEY": "..."}}
     "providers": {
         "chatgpt": {"enabled": True, "bin": "codex", "model": "",
                     "extra_args": ["-c", "model_reasoning_effort=\"high\""]},
@@ -278,6 +285,7 @@ def build_claude(spec, workdir: Path, prompt: str, images: list[Path], web: bool
 
 
 def build_gemini(spec, workdir: Path, prompt: str, images: list[Path], web: bool, domains: list[str]):
+    prompt = prompt.replace("@", "(at)")          # Gemini -p reads "@word" as a file to attach
     head = note(web, domains)
     if images:
         head += "Chart screenshots: " + " ".join(f"@{p.name}" for p in images) + "\n\n"
@@ -305,7 +313,7 @@ async def run_cli(name: str, spec: dict, workdir: Path, prompt: str, images: lis
     proc = await asyncio.create_subprocess_exec(
         *argv, cwd=str(workdir),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        env={**os.environ, "NO_COLOR": "1", "TERM": "dumb"},
+        env={**os.environ, "NO_COLOR": "1", "TERM": "dumb", **(spec.get("env") or {})},
     )
     try:
         out, err = await asyncio.wait_for(proc.communicate(stdin_text.encode("utf-8")), timeout)
@@ -345,6 +353,28 @@ class Bridge:
         self.research_task: asyncio.Task | None = None
         self.heartbeat_task: asyncio.Task | None = None
         self.last_housekeeping = 0.0
+        self.last_alerts: dict[str, float] = {}
+        self.usage_path = self.state / "usage.json"
+        try:
+            self.usage = json.loads(self.usage_path.read_text())
+        except (OSError, ValueError):
+            self.usage = {}
+
+    def budget_ok(self, name: str) -> bool:
+        """Count a call against the provider's daily budget; False = budget exhausted (call is skipped)."""
+        day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        if self.usage.get("day") != day:
+            self.usage = {"day": day}
+        limit = int(self.providers[name].get("daily_budget") or 0)
+        used = self.usage.get(name, 0)
+        if limit and used >= limit:
+            return False
+        self.usage[name] = used + 1
+        try:
+            write_atomic(self.usage_path, json.dumps(self.usage))
+        except OSError:
+            pass
+        return True
 
     # ---- folders inside MQL5/Files/AIBridge
     def sub(self, name: str) -> Path:
@@ -355,12 +385,25 @@ class Bridge:
         """{ai: (text, error, model)}"""
         async def one(name, spec):
             p = prompts[name] if isinstance(prompts, dict) else prompts
+            if not self.budget_ok(name):
+                log.warning("%s: daily call budget reached - abstaining", name)
+                return name, ("", "daily call budget reached", "")
             try:
                 text, model = await run_cli(name, spec, workdir, p, images, timeout, web, self.domains)
                 return name, (text, "", model)
             except Exception as e:
                 log.error("%s failed: %s", name, e)
-                return name, ("", str(e), "")
+                fb = spec.get("fallback")
+                if not fb:
+                    return name, ("", str(e), "")
+                try:
+                    text, model = await run_cli(name, {**spec, **fb, "fallback": None}, workdir, p, images,
+                                                timeout, web, self.domains)
+                    log.info("%s: answered by its fallback", name)
+                    return name, (text, "", model + " (fallback)")
+                except Exception as e2:
+                    log.error("%s fallback failed: %s", name, e2)
+                    return name, ("", f"{e} | fallback: {e2}", "")
         return dict(await asyncio.gather(*(one(n, s) for n, s in self.providers.items())))
 
     def lessons(self, ai: str) -> str:
@@ -383,11 +426,20 @@ class Bridge:
 
         prompts = {ai: self.brain.learning_context(ai, sym, self.lessons(ai)) + base + self.brain.output_extra(meta)
                    for ai in self.providers}
+        for ai, ptxt in prompts.items():                 # evidence log: exactly what each AI was sent
+            (req / f"prompt_{ai}.txt").write_text(ptxt, encoding="utf-8")
         raw = await self.ask_all(req.resolve(), prompts, images, self.cfg["web_access"]["trades"],
                                  self.cfg["answer_timeout_seconds"])
+        try:   # moment the answers arrived, in broker server time (grading and the live trade start here)
+            meta["t0"] = str(int(time.time()) + int(meta["server_time"]) - int(meta["created_unix"]))
+        except (KeyError, ValueError):
+            pass
 
         parsed = {}
+        prev_models = {n: b.get("model") for n, b in self.brain.board().items()}
         for name, (text, err, model) in raw.items():
+            if model and prev_models.get(name) and model != prev_models[name]:
+                log.warning("%s: MODEL CHANGED %s -> %s (scores are kept per model)", name, prev_models[name], model)
             (req / f"answer_{name}.txt").write_text((f"[model: {model}]\n" + text) if text else f"ERROR: {err}",
                                                     encoding="utf-8")
             dec, conf, sl, tp = parse_answer(text) if text else ("ERROR", 0, 0.0, 0.0)
@@ -400,6 +452,7 @@ class Bridge:
                             "lean": parse_lean(text) if dec == "HOLD" else "NONE",
                             "probs": parse_probs(text) if dec != "ERROR" else None,
                             "model": model, "answer_sha": sha256(text) if text else "", "urls": urls,
+                            "prompt_sha": sha256(prompts[name]),
                             "error": err if dec == "ERROR" else ""}
 
         if "bid" in meta and "ask" in meta:
@@ -437,6 +490,9 @@ class Bridge:
             for n, b in sorted(board.items(), key=lambda kv: -kv[1]["net_r"]))
         txt += "\nBaselines: " + "  ".join(f"{n.strip('_')} {b['episodes']}ep {b['net_r']:+.2f}R"
                                            for n, b in self.brain.baseline_table().items())
+        alerts = self.brain.alerts()
+        if alerts:
+            txt += "\nALERTS:\n" + "\n".join("  ! " + a for a in alerts)
         write_atomic(ctrl / "scoreboard.txt", txt + "\n")
         write_atomic(ctrl / "track.txt", "\n".join(self.brain.track_symbols()) + "\n")
         wl = self.brain.stats()["watchlist"]
@@ -465,8 +521,30 @@ class Bridge:
             current = [s for s in read_text(self.sub("context") / "watchlist_current.txt").splitlines() if s.strip()]
             if current:
                 self.brain._append("watchlist", symbols=current, date="init", added=[], removed=[])
+        self.record_fills()
+        for a in self.brain.alerts():                       # humans only; at most once an hour each
+            if time.time() - self.last_alerts.get(a, 0) > 3600:
+                self.last_alerts[a] = time.time()
+                log.warning("ALERT: %s", a)
         self.write_control()
         self.maybe_start_research()
+
+    def record_fills(self):
+        """fill.txt written by the EA after a real order -> '_live' stream (actual price, time, slippage)."""
+        if self.root is None or not self.root.exists():
+            return
+        for d in self.root.iterdir():
+            if not d.is_dir() or not (d / "fill.txt").exists() or (d / "fill.recorded").exists():
+                continue
+            meta = read_kv(d / "request.txt")
+            meta.setdefault("id", d.name)
+            fill = read_kv(d / "fill.txt")
+            try:
+                if "bid" in meta and self.brain.record_fill(meta, fill):
+                    log.info("Live fill recorded for %s: %s", d.name, fill)
+            except (KeyError, ValueError) as e:
+                log.warning("bad fill.txt in %s: %s", d.name, e)
+            (d / "fill.recorded").write_text("1")
 
     def research_due(self) -> str | None:
         rc = self.cfg["research"]
@@ -609,7 +687,14 @@ SOURCES: the URLs you used, comma separated
             newest[sym] = d
         return sorted(newest.values(), key=lambda p: p.stat().st_mtime)
 
+    def log_versions(self):
+        """Pin-and-check: CLI versions go into the ledger, so a silent CLI update is visible in the record."""
+        vers = cli_versions(self.providers)
+        log.info("CLI versions: %s", vers)
+        self.brain._append("env", versions=vers)
+
     async def run(self):
+        self.log_versions()
         self.heartbeat_task = asyncio.create_task(self.heartbeat_loop())
         while True:
             try:
@@ -634,6 +719,22 @@ SOURCES: the URLs you used, comma separated
 
 
 # --------------------------------------------------------------------------------------------
+def cli_versions(providers: dict) -> dict:
+    import subprocess
+    out = {}
+    for name, spec in providers.items():
+        path = shutil.which(spec["bin"])
+        if not path:
+            out[name] = "not found"
+            continue
+        try:
+            r = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=30)
+            out[name] = (r.stdout or r.stderr).strip().splitlines()[0][:80] if (r.stdout or r.stderr).strip() else "?"
+        except (OSError, subprocess.SubprocessError) as e:
+            out[name] = f"error: {e}"[:80]
+    return out
+
+
 def check(cfg: dict) -> bool:
     ok = True
     print("CLIs:")
@@ -648,6 +749,7 @@ def check(cfg: dict) -> bool:
     wa = cfg["web_access"]
     print(f"Web access: trades={wa['trades']} research={wa['research']} "
           f"allowlist={len(wa.get('allowed_domains') or [])} domains")
+    print("Versions:", cli_versions({n: s for n, s in cfg["providers"].items() if s.get("enabled", True)}))
     print("Login status: run  codex login status  |  claude auth status  |  gemini (interactive)")
     return ok and root is not None
 
@@ -687,10 +789,14 @@ async def main():
         print("AI RECORDS (episodes = overlapping calls merged; net R after spread, commission and hurdle)\n"
               + b.scoreboard_text())
         print("\nENSEMBLE vs NULL BASELINES (same grading)\n" + b.baselines_text())
+        al = b.alerts()
+        if al:
+            print("\nALERTS\n" + "\n".join("  ! " + a for a in al))
         print("\nBY MODEL (what actually answered)")
         for k, v in sorted(b.model_table().items()):
             print(f"  {k:40s} {v['episodes']:4d} ep  net {v['net_r']:+.3f}R  t {v['t']:+.2f}")
         print("\nSTRATEGIES\n" + b.strategies_text())
+        print("\n" + b.analytics_text())
         print("\nWATCHLIST:", b.stats()["watchlist"])
         dd = b.cfg["drought_decisions"]
         print(f"\n{b.drought()} decisions since the last trade (drought mode {'after ' + str(dd) if dd else 'off'})")

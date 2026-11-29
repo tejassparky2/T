@@ -1,8 +1,10 @@
 //+------------------------------------------------------------------+
 //|                                              AI_TriVote_EA.mq5   |
-//|  v3: multi-symbol watchlist + self-learning bridge + hard risk     |
+//|  v4: multi-symbol watchlist + self-learning bridge + hard risk     |
 //|  limits in code (daily/weekly loss stops, drawdown halt, USD and   |
-//|  total exposure caps, Friday flat, time exit, bridge heartbeat).   |
+//|  total exposure caps, Friday flat, time exit, bridge heartbeat),   |
+//|  tier-1 news / fix / rollover blocks, any decision timeframe,      |
+//|  numbers-vs-charts A/B, real fills reported back to the bridge.    |
 //|  For every symbol in the watchlist it sends M15/H1/H4/D1 charts,  |
 //|  positions, trade history and news to ChatGPT, Claude and Gemini  |
 //|  (official CLIs through ai_bridge.py - no API keys). The bridge   |
@@ -10,7 +12,7 @@
 //|  points, picks strategies and changes the watchlist by AI vote.   |
 //+------------------------------------------------------------------+
 #property copyright "AI TriVote EA"
-#property version   "3.00"
+#property version   "4.00"
 #property description "Self-learning majority-vote EA: ChatGPT + Claude + Gemini via their CLIs (no API keys)."
 
 #include <Trade\Trade.mqh>
@@ -18,7 +20,7 @@
 //--- Bridge
 input group "=== AI Bridge ==="
 input string          InpBridgeFolder       = "AIBridge";   // Sub-folder inside MQL5\Files
-input ENUM_TIMEFRAMES InpTriggerTF          = PERIOD_M15;   // Analyse the watchlist on every new bar of
+input ENUM_TIMEFRAMES InpTriggerTF          = PERIOD_M15;   // DECISION timeframe: analyse on every new bar of (M15, H1, H4 - not "current")
 input bool            InpAnalyseOnStart     = true;         // Analyse immediately when EA starts
 input int             InpResponseTimeoutSec = 600;          // Max seconds to wait for votes (per symbol)
 input int             InpChartLoadSec       = 4;            // Seconds to let charts redraw after switching symbol
@@ -26,6 +28,9 @@ input int             InpShotWidth          = 1600;         // Screenshot width 
 input int             InpShotHeight         = 900;          // Screenshot height (px)
 input string          InpChartTemplate      = "";           // Optional template for screenshot charts (e.g. "ai.tpl")
 input int             InpCandlesInPrompt    = 6;            // Last N closed candles per TF written as numbers
+input int             InpChartsMode         = 2;            // 0 = charts + numbers, 1 = numbers only, 2 = alternate (A/B test)
+input int             InpHorizonBars        = 16;           // Grading horizon in bars of InpTriggerTF (sent to the bridge)
+input int             InpExportM1Bars       = 1500;         // M1 bars exported per symbol (grading from the answer time)
 
 //--- Symbols
 input group "=== Symbols (watchlist) ==="
@@ -48,7 +53,8 @@ input double          InpMaxRiskMult        = 1.0;          // Never scale lots 
 input int             InpMaxPositions       = 1;            // Max open positions per symbol (this EA)
 input bool            InpCloseOnOpposite    = true;         // Opposite decision -> close open positions
 input double          InpMaxSpreadATR       = 0.15;         // Skip entry if spread > this x ATR(M15) (0 = off)
-input double          InpMaxDriftATR        = 0.25;         // Skip entry if price moved more than this x ATR(M15) since the request (0 = off)
+input double          InpMaxDriftATR        = 0.25;         // Skip entry if price moved more than this x ATR (decision TF) since the request (0 = off)
+input int             InpCooldownMin        = 30;           // No new entry on a symbol for this long after an EA position there closed (0 = off)
 input ulong           InpMagic              = 20261129;     // Magic number
 input int             InpSlippagePoints     = 20;           // Max slippage (points)
 
@@ -65,7 +71,9 @@ input double          InpXAGRiskFactor      = 0.5;          // Silver trades ris
 input bool            InpFridayFlat         = true;         // Flat by Friday evening, no entries into the weekend
 input int             InpFridayNoEntryUTC   = 18;           // Friday: no new entries from this hour (UTC)
 input int             InpFridayCloseUTC     = 20;           // Friday: close all EA positions from this hour (UTC)
-input int             InpMaxHoldMinutes     = 240;          // Close EA positions after this long = bridge grading horizon (0 = off)
+input int             InpMaxHoldMinutes     = 0;            // Close EA positions after this long: 0 = auto (horizon bars x decision TF), -1 = off
+input int             InpLossStreak         = 7;            // Halve risk after this many losing trades in a row (0 = off)
+input bool            InpVolRegimeHalve     = true;         // Halve risk when ATR(D1) is above its 1-year 90th percentile
 input int             InpHeartbeatMaxSec    = 180;          // No new entries if the bridge heartbeat is older than this (0 = off)
 
 //--- News
@@ -75,6 +83,10 @@ input int             InpNewsBackHours      = 12;           // Include events fr
 input int             InpNewsAheadHours     = 24;           // Include events in the next N hours
 input bool            InpNewsFilter         = true;         // Block NEW entries around high-impact news
 input int             InpNewsBlockMinutes   = 30;           // Minutes before/after high-impact news
+input int             InpTier1AfterMin      = 60;           // Tier-1 (NFP, US CPI, FOMC, ECB/BoE/BoJ): block this long AFTER (FOMC +30 for the press conference)
+input int             InpTier1FlattenMin    = 15;           // Close EA positions this many minutes before a tier-1 event (0 = off)
+input bool            InpFixBlock           = true;         // No entries around the 4pm London WM/R fix (wider at month-end) and 15:00 GMT
+input bool            InpRolloverBlock      = true;         // No entries around the 17:00 New York rollover and in the 00:00 GMT (Tokyo open) hour
 
 //--- History / export
 input group "=== History & data export (for scoring) ==="
@@ -125,6 +137,8 @@ bool             g_ddHalt      = false;
 datetime         g_lastManage  = 0;
 double           g_reqBid      = 0;   // prices at request time (drift guard)
 double           g_reqAsk      = 0;
+int              g_reqCount    = 0;   // alternates charts / numbers-only in A/B mode
+string           g_variant     = "charts";
 
 //+------------------------------------------------------------------+
 int OnInit()
@@ -160,16 +174,16 @@ int OnInit()
    if(InpRiskPercent > HARD_MAX_RISK_PCT)
       PrintFormat("InpRiskPercent %.2f is above the hard cap - using %.2f%%", InpRiskPercent, HARD_MAX_RISK_PCT);
    PrintFormat("Risk limits: %.2f%%/trade, daily stop %.1f%%, weekly stop %.1f%%, half size at -%.1f%%, halt at -%.1f%%, "
-               "USD side %.1fx, total open %.1f%%, time exit %d min, Friday flat %s",
+               "USD side %.1fx, total open %.1f%%, time exit %d min, Friday flat %s, decision TF %s",
                UnitRiskPct(), Lim(InpDailyLossPct, HARD_DAILY_LOSS), Lim(InpWeeklyLossPct, HARD_WEEKLY_LOSS),
                Lim(InpDDHalvePct, HARD_DD_HALVE), Lim(InpDDHaltPct, HARD_DD_HALT), Lim(InpMaxUSDRiskMult, HARD_USD_MULT),
-               Lim(InpMaxTotalRiskPct, HARD_TOTAL_RISK), InpMaxHoldMinutes, InpFridayFlat ? "on" : "off");
+               Lim(InpMaxTotalRiskPct, HARD_TOTAL_RISK), HoldMinutes(), InpFridayFlat ? "on" : "off", TFName(InpTriggerTF));
 
    g_initTime  = TimeLocal();
    g_lastBar   = iTime(_Symbol, InpTriggerTF, 0);
    g_firstDone = !InpAnalyseOnStart;
    EventSetTimer(1);
-   PrintFormat("AI_TriVote_EA v3 started. Bridge folder: MQL5\\Files\\%s", InpBridgeFolder);
+   PrintFormat("AI_TriVote_EA v4 started. Bridge folder: MQL5\\Files\\%s", InpBridgeFolder);
    return(INIT_SUCCEEDED);
   }
 
@@ -446,8 +460,20 @@ bool InWatchlist(string s)
 void ExportMarket(string sym)
   {
    string key = FileKey(sym);
-   WriteBars(sym, PERIOD_M15, InpExportBars, InpBridgeFolder + "\\market\\" + key + "_M15.csv");
-   WriteBars(sym, PERIOD_D1, 60, InpBridgeFolder + "\\market\\" + key + "_D1.csv");
+   string dir = InpBridgeFolder + "\\market\\" + key;
+   WriteBars(sym, PERIOD_M1, InpExportM1Bars, dir + "_M1.csv");
+   WriteBars(sym, PERIOD_M15, InpExportBars, dir + "_M15.csv");
+   WriteBars(sym, PERIOD_H1, InpExportBars, dir + "_H1.csv");
+   WriteBars(sym, PERIOD_D1, 60, dir + "_D1.csv");
+   if(InpTriggerTF != PERIOD_M1 && InpTriggerTF != PERIOD_M15 && InpTriggerTF != PERIOD_H1 && InpTriggerTF != PERIOD_D1)
+      WriteBars(sym, InpTriggerTF, InpExportBars, dir + "_" + TFName(InpTriggerTF) + ".csv");
+  }
+
+//--- "M15", "H1", ... (same names the bridge uses for market files)
+string TFName(ENUM_TIMEFRAMES tf)
+  {
+   string s = EnumToString(tf);
+   return (StringFind(s, "PERIOD_") == 0) ? StringSubstr(s, 7) : s;
   }
 
 void WriteBars(string sym, ENUM_TIMEFRAMES tf, int n, string path)
@@ -550,12 +576,15 @@ bool WriteRequest(string sym)
    g_reqId  = StringFormat("%04d%02d%02d_%02d%02d%02d_%s", t.year, t.mon, t.day, t.hour, t.min, t.sec, FileKey(sym));
    g_reqDir = InpBridgeFolder + "\\" + g_reqId;
 
-   if(!WriteText(g_reqDir + "\\prompt.txt", BuildPrompt(sym)))
+   bool charts = (InpChartsMode == 0) || (InpChartsMode == 2 && g_reqCount % 2 == 0);
+   g_reqCount++;
+   g_variant = charts ? "charts" : "numbers";
+   if(!WriteText(g_reqDir + "\\prompt.txt", BuildPrompt(sym, charts)))
       return false;
 
    string key    = FileKey(sym);
    string images = "";
-   for(int i = 0; i < 4; i++)
+   for(int i = 0; i < 4 && charts; i++)
      {
       ChartNavigate(g_chart[i], CHART_END, 0);
       ChartRedraw(g_chart[i]);
@@ -579,10 +608,15 @@ bool WriteRequest(string sym)
                  "ask=" + DoubleToString(g_reqAsk, dg) + "\n" +
                  "point=" + DoubleToString(SymbolInfoDouble(sym, SYMBOL_POINT), 10) + "\n" +
                  "digits=" + IntegerToString(dg) + "\n" +
-                 "atr=" + DoubleToString(CalcATR(sym, PERIOD_M15, InpATRPeriod), dg + 1) + "\n" +
+                 "atr=" + DoubleToString(CalcATR(sym, InpTriggerTF, InpATRPeriod), dg + 1) + "\n" +
+                 "atr_h1=" + DoubleToString(CalcATR(sym, PERIOD_H1, InpATRPeriod), dg + 1) + "\n" +
                  "sl_atr=" + DoubleToString(InpSL_ATR, 2) + "\n" +
                  "tp_atr=" + DoubleToString(InpTP_ATR, 2) + "\n" +
-                 "bar_seconds=" + IntegerToString(PeriodSeconds(PERIOD_M15)) + "\n" +
+                 "bar_seconds=" + IntegerToString(PeriodSeconds(InpTriggerTF)) + "\n" +
+                 "tf=" + TFName(InpTriggerTF) + "\n" +
+                 "horizon_bars=" + IntegerToString(InpHorizonBars) + "\n" +
+                 "cycle=" + IntegerToString((long)g_lastBar) + "\n" +
+                 "variant=" + g_variant + "\n" +
                  "timeout_sec=" + IntegerToString(InpResponseTimeoutSec) + "\n" +
                  "images=" + images + "\n";
    WriteText(g_reqDir + "\\request.txt", meta);
@@ -593,25 +627,32 @@ bool WriteRequest(string sym)
   }
 
 //+------------------------------------------------------------------+
-string BuildPrompt(string sym)
+string BuildPrompt(string sym, bool charts)
   {
    int    dg   = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
    double bid  = SymbolInfoDouble(sym, SYMBOL_BID);
    double ask  = SymbolInfoDouble(sym, SYMBOL_ASK);
    long   spr  = SymbolInfoInteger(sym, SYMBOL_SPREAD);
-   double atr15= CalcATR(sym, PERIOD_M15, InpATRPeriod);
-   double atr1h= CalcATR(sym, PERIOD_H1, InpATRPeriod);
+   string tf   = TFName(InpTriggerTF);
 
    string s = "";
    s += "You are one of THREE independent professional forex/metals analysts. Your vote is combined with two other AIs; ";
-   s += "a trade is only opened when at least 2 of 3 agree. Be objective and say HOLD when there is no clear edge.\n\n";
+   s += "a trade is only opened when at least 2 of 3 agree. Be objective: BUY or SELL when you expect the trade to be ";
+   s += "profitable after spread and costs, HOLD when you do not.\n\n";
    s += "INSTRUMENT: " + sym + "\n";
+   s += "DECISION TIMEFRAME: " + tf + " (the trade is managed for up to " + IntegerToString(InpHorizonBars) + " " + tf + " bars)\n";
    s += "SERVER TIME: " + TimeToString(TimeCurrent(), TIME_DATE | TIME_MINUTES) + "\n";
-   s += StringFormat("BID: %s   ASK: %s   SPREAD: %I64d points\n", DoubleToString(bid, dg), DoubleToString(ask, dg), spr);
-   s += StringFormat("ATR(%d) M15: %s   ATR(%d) H1: %s\n\n", InpATRPeriod, DoubleToString(atr15, dg), InpATRPeriod, DoubleToString(atr1h, dg));
+   s += StringFormat("BID: %s   ASK: %s   SPREAD: %I64d points\n\n", DoubleToString(bid, dg), DoubleToString(ask, dg), spr);
 
-   s += "ATTACHED: 4 chart screenshots of " + sym + " - 15-minute, 1-hour, 4-hour and Daily (the timeframe is in each file name: M15, H1, H4, D1).\n";
-   s += "Do a top-down analysis: D1/H4 for trend and key levels, H1 for structure, M15 for entry timing.\n\n";
+   s += NumbersText(sym) + "\n";
+   if(charts)
+     {
+      s += "ATTACHED: 4 chart screenshots of " + sym + " - 15-minute, 1-hour, 4-hour and Daily (the timeframe is in each file name: M15, H1, H4, D1).\n";
+      s += "Use the screenshots for context (trend, structure); take exact levels from the numbers above, not from the images.\n";
+     }
+   else
+      s += "No chart screenshots this time: decide from the numbers.\n";
+   s += "Do a top-down analysis: D1/H4 for trend and key levels, H1 for structure, lower timeframes for entry timing.\n\n";
 
    s += "LAST CLOSED CANDLES (time, open, high, low, close):\n";
    for(int i = 0; i < 4; i++)
@@ -633,6 +674,82 @@ string BuildPrompt(string sym)
    s += "STOP_LOSS: price (or 0)\n";
    s += "TAKE_PROFIT: price (or 0)\n";
    return s;
+  }
+
+//--- decision-relevant numbers as text (LLMs read printed numbers far better than values off chart axes)
+string NumbersText(string sym)
+  {
+   int    dg  = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   double bid = SymbolInfoDouble(sym, SYMBOL_BID);
+   double atr = CalcATR(sym, InpTriggerTF, InpATRPeriod);
+   string s = "KEY NUMBERS (computed by the EA from closed bars):\n";
+   s += StringFormat("  ATR(%d): M15 %s | H1 %s | H4 %s | D1 %s\n", InpATRPeriod,
+                     DoubleToString(CalcATR(sym, PERIOD_M15, InpATRPeriod), dg), DoubleToString(CalcATR(sym, PERIOD_H1, InpATRPeriod), dg),
+                     DoubleToString(CalcATR(sym, PERIOD_H4, InpATRPeriod), dg), DoubleToString(CalcATR(sym, PERIOD_D1, InpATRPeriod), dg));
+   s += "  " + TrendText(sym, PERIOD_D1, "D1") + "\n";
+   s += "  " + TrendText(sym, PERIOD_H4, "H4") + "\n";
+   s += "  " + RangeText(sym, PERIOD_H1, "H1", 20) + "\n";
+   s += "  " + RangeText(sym, PERIOD_H4, "H4", 20) + "\n";
+   s += "  " + RangeText(sym, PERIOD_D1, "previous day", 1) + "\n";
+   double step = RoundStep(sym, bid);
+   if(step > 0 && atr > 0)
+     {
+      double below = MathFloor(bid / step) * step, above = below + step;
+      s += StringFormat("  Round numbers: %s below (%.1f ATR away), %s above (%.1f ATR away)\n",
+                        DoubleToString(below, dg), (bid - below) / atr, DoubleToString(above, dg), (above - bid) / atr);
+     }
+   MqlDateTime g;
+   TimeToStruct(TimeGMT(), g);
+   string sess = (g.hour < 7) ? "Asia" : (g.hour < 12) ? "London" : (g.hour < 16) ? "London/New York overlap" :
+                 (g.hour < 21) ? "New York" : "late New York / rollover";
+   s += StringFormat("  Session: %s (%02d:%02d UTC)\n", sess, g.hour, g.min);
+   return s;
+  }
+
+double SMAClose(string sym, ENUM_TIMEFRAMES tf, int n)
+  {
+   double c[];
+   if(CopyClose(sym, tf, 1, n, c) < n)
+      return 0;
+   double sum = 0;
+   for(int i = 0; i < n; i++)
+      sum += c[i];
+   return sum / n;
+  }
+
+string TrendText(string sym, ENUM_TIMEFRAMES tf, string name)
+  {
+   int    dg = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   double c[];
+   double s20 = SMAClose(sym, tf, 20), s50 = SMAClose(sym, tf, 50);
+   if(s20 <= 0 || s50 <= 0 || CopyClose(sym, tf, 1, 1, c) < 1)
+      return name + " trend: n/a";
+   string st = (c[0] > s20 && s20 > s50) ? "UP" : ((c[0] < s20 && s20 < s50) ? "DOWN" : "MIXED");
+   return StringFormat("%s trend: %s (last close %s, SMA20 %s, SMA50 %s)", name, st, DoubleToString(c[0], dg),
+                       DoubleToString(s20, dg), DoubleToString(s50, dg));
+  }
+
+string RangeText(string sym, ENUM_TIMEFRAMES tf, string name, int n)
+  {
+   int    dg = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   double h[], l[];
+   if(CopyHigh(sym, tf, 1, n, h) < n || CopyLow(sym, tf, 1, n, l) < n)
+      return name + " range: n/a";
+   string lbl = (n > 1) ? StringFormat("%s swing (last %d closed bars)", name, n) : name;
+   return StringFormat("%s high %s / low %s", lbl, DoubleToString(h[ArrayMaximum(h)], dg), DoubleToString(l[ArrayMinimum(l)], dg));
+  }
+
+//--- spacing of "round numbers" where stop orders cluster: 50 pips for FX, 50 / 0.5 for gold / silver
+double RoundStep(string sym, double price)
+  {
+   int    dg   = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   string base = SymbolInfoString(sym, SYMBOL_CURRENCY_BASE);
+   bool   metal = (base == "XAU" || base == "XAG" || base == "XPT" || base == "XPD" || price > 500);
+   if(!metal && (dg == 3 || dg == 5))
+      return 500 * SymbolInfoDouble(sym, SYMBOL_POINT);
+   if(price <= 0)
+      return 0;
+   return 5.0 * MathPow(10, MathFloor(MathLog10(price)) - 2);
   }
 
 string CandlesText(string sym, ENUM_TIMEFRAMES tf, string name, int n)
@@ -757,24 +874,78 @@ string NewsText(string sym)
    return s == "" ? "  no medium/high impact events\n" : s;
   }
 
+//--- tier-1: NFP, US CPI, FOMC / Fed rate, ECB / BoE / BoJ decisions (price discovery ~minutes, volume ~1-2 h)
+bool IsTier1(string cur, string name)
+  {
+   string n = name;
+   StringToLower(n);
+   if(cur == "USD")
+      return StringFind(n, "nonfarm") >= 0 || StringFind(n, "non-farm") >= 0 || StringFind(n, "cpi") >= 0 ||
+             StringFind(n, "consumer price index") >= 0 || IsFOMC(n);
+   if(cur == "EUR" || cur == "GBP" || cur == "JPY")
+      return StringFind(n, "rate decision") >= 0 || StringFind(n, "monetary policy") >= 0;
+   return false;
+  }
+
+bool IsFOMC(string lowerName)
+  {
+   return StringFind(lowerName, "fomc") >= 0 || StringFind(lowerName, "fed interest rate") >= 0 ||
+          StringFind(lowerName, "federal funds") >= 0;
+  }
+
+//--- new entries blocked: high-impact -N/+N min; tier-1 -N/+InpTier1AfterMin (FOMC +30 more for the press conference)
 bool HighImpactNewsNear(string sym)
   {
    string base  = SymbolInfoString(sym, SYMBOL_CURRENCY_BASE);
    string quote = SymbolInfoString(sym, SYMBOL_CURRENCY_PROFIT);
    datetime now = TimeCurrent();
+   int before = InpNewsBlockMinutes;
+   int after1 = MathMax(InpTier1AfterMin, InpNewsBlockMinutes);
    MqlCalendarValue vals[];
-   int n = CalendarValueHistory(vals, now - InpNewsBlockMinutes * 60, now + InpNewsBlockMinutes * 60);
+   int n = CalendarValueHistory(vals, now - (after1 + 30) * 60, now + before * 60);
    for(int i = 0; i < n; i++)
      {
       MqlCalendarEvent ev;
       MqlCalendarCountry co;
       if(!CalendarEventById(vals[i].event_id, ev) || !CalendarCountryById(ev.country_id, co))
          continue;
-      if((co.currency == base || co.currency == quote) && ev.importance == CALENDAR_IMPORTANCE_HIGH)
+      if((co.currency != base && co.currency != quote) || ev.importance != CALENDAR_IMPORTANCE_HIGH)
+         continue;
+      bool t1 = IsTier1(co.currency, ev.name);
+      int afterMin = before;
+      if(t1)
         {
-         PrintFormat("News filter %s: %s %s at %s", sym, co.currency, ev.name, TimeToString(vals[i].time));
+         string ln = ev.name;
+         StringToLower(ln);
+         afterMin = after1 + (IsFOMC(ln) ? 30 : 0);
+        }
+      if(now >= vals[i].time - before * 60 && now <= vals[i].time + afterMin * 60)
+        {
+         PrintFormat("News filter %s: %s %s at %s%s", sym, co.currency, ev.name, TimeToString(vals[i].time),
+                     t1 ? " (tier-1)" : "");
          return true;
         }
+     }
+   return false;
+  }
+
+//--- a tier-1 event for this symbol's currencies within the next `minutes`
+bool Tier1Within(string sym, int minutes)
+  {
+   string base  = SymbolInfoString(sym, SYMBOL_CURRENCY_BASE);
+   string quote = SymbolInfoString(sym, SYMBOL_CURRENCY_PROFIT);
+   datetime now = TimeCurrent();
+   MqlCalendarValue vals[];
+   int n = CalendarValueHistory(vals, now, now + minutes * 60);
+   for(int i = 0; i < n; i++)
+     {
+      MqlCalendarEvent ev;
+      MqlCalendarCountry co;
+      if(!CalendarEventById(vals[i].event_id, ev) || !CalendarCountryById(ev.country_id, co))
+         continue;
+      if((co.currency == base || co.currency == quote) && ev.importance == CALENDAR_IMPORTANCE_HIGH &&
+         IsTier1(co.currency, ev.name))
+         return true;
      }
    return false;
   }
@@ -890,12 +1061,22 @@ void ExecuteDecision(string sym, int dir, double aiSL, double aiTP, double mult)
       PrintFormat("%s: entry skipped - high-impact news window.", sym);
       return;
      }
-
-   double atr    = CalcATR(sym, PERIOD_M15, InpATRPeriod);
-   double spread = SymbolInfoDouble(sym, SYMBOL_ASK) - SymbolInfoDouble(sym, SYMBOL_BID);
-   if(InpMaxSpreadATR > 0 && atr > 0 && spread > atr * InpMaxSpreadATR)
+   if(InpCooldownMin > 0 && same == 0)
      {
-      PrintFormat("%s: entry skipped - spread %s > %.2f x ATR", sym, DoubleToString(spread, dg), InpMaxSpreadATR);
+      int since = MinutesSinceLastClose(sym);
+      if(since < InpCooldownMin)
+        {
+         PrintFormat("%s: entry skipped - cooldown (%d of %d min since the last EA position closed)", sym, since, InpCooldownMin);
+         return;
+        }
+     }
+
+   double atr    = CalcATR(sym, InpTriggerTF, InpATRPeriod);           // decision-timeframe ATR (SL/TP, drift)
+   double atr15  = CalcATR(sym, PERIOD_M15, InpATRPeriod);             // cost check stays on M15
+   double spread = SymbolInfoDouble(sym, SYMBOL_ASK) - SymbolInfoDouble(sym, SYMBOL_BID);
+   if(InpMaxSpreadATR > 0 && atr15 > 0 && spread > atr15 * InpMaxSpreadATR)
+     {
+      PrintFormat("%s: entry skipped - spread %s > %.2f x ATR(M15)", sym, DoubleToString(spread, dg), InpMaxSpreadATR);
       return;
      }
    if(atr <= 0)
@@ -938,8 +1119,22 @@ void ExecuteDecision(string sym, int dir, double aiSL, double aiTP, double mult)
    double riskPct = unitPct * m;
    if(IsSilver(sym))
       riskPct *= MathMax(0.0, MathMin(InpXAGRiskFactor, HARD_XAG_FACTOR));
+   string sizeNotes = "";
    if(DrawdownPct() >= Lim(InpDDHalvePct, HARD_DD_HALVE))
+     {
       riskPct *= 0.5;
+      sizeNotes += " drawdown";
+     }
+   if(InpLossStreak > 0 && LossStreak() >= InpLossStreak)
+     {
+      riskPct *= 0.5;
+      sizeNotes += " loss-streak";
+     }
+   if(InpVolRegimeHalve && HighVolRegime(sym))
+     {
+      riskPct *= 0.5;
+      sizeNotes += " high-volatility";
+     }
    double usdRisk = 0, totRisk = 0;
    int    usdSide = USDDir(sym, dir);
    OpenRisk(usdSide, usdRisk, totRisk);
@@ -963,13 +1158,23 @@ void ExecuteDecision(string sym, int dir, double aiSL, double aiTP, double mult)
 
    if(InpDryRun)
      {
-      PrintFormat("[DRY RUN] %s %s %.2f lots @ %s SL %s TP %s (risk %.2f = x%.2f)", sym, cmt, lots,
-                  DoubleToString(price, dg), DoubleToString(sl, dg), DoubleToString(tp, dg), allowed, m);
+      PrintFormat("[DRY RUN] %s %s %.2f lots @ %s SL %s TP %s (risk %.2f = x%.2f%s)", sym, cmt, lots,
+                  DoubleToString(price, dg), DoubleToString(sl, dg), DoubleToString(tp, dg), allowed, m,
+                  (sizeNotes == "") ? "" : ", halved:" + sizeNotes);
       return;
      }
    bool ok = (dir > 0) ? trade.Buy(lots, sym, 0, sl, tp, cmt) : trade.Sell(lots, sym, 0, sl, tp, cmt);
    if(ok && (trade.ResultRetcode() == TRADE_RETCODE_DONE || trade.ResultRetcode() == TRADE_RETCODE_PLACED))
+     {
       PrintFormat("%s: opened %s %.2f lots SL %s TP %s", sym, cmt, lots, DoubleToString(sl, dg), DoubleToString(tp, dg));
+      double fp = trade.ResultPrice();                     // real fill -> the bridge grades it as "_live"
+      if(fp <= 0)
+         fp = price;
+      WriteText(g_reqDir + "\\fill.txt",
+                StringFormat("ticket=%I64u\ndir=%s\nprice=%s\nsl=%s\ntp=%s\nlots=%.2f\ntime=%I64d\n", trade.ResultOrder(),
+                             (dir > 0) ? "BUY" : "SELL", DoubleToString(fp, dg), DoubleToString(sl, dg),
+                             DoubleToString(tp, dg), lots, (long)TimeCurrent()));
+     }
    else
       PrintFormat("%s: order failed: %d %s", sym, trade.ResultRetcode(), trade.ResultRetcodeDescription());
   }
@@ -1137,6 +1342,9 @@ string EntryBlockReason()
       return StringFormat("weekly loss stop (%.2f%% down this week)", WeekLossPct());
    if(InpFridayFlat && IsFridayNoEntryTime())
       return "Friday evening / weekend";
+   string sess = SessionBlockReason();
+   if(sess != "")
+      return sess;
    if(InpHeartbeatMaxSec > 0)
      {
       int age = HeartbeatAge();
@@ -1206,8 +1414,10 @@ void ManageRisk()
       string why = "";
       if(friday)
          why = "Friday flat";
-      else if(InpMaxHoldMinutes > 0 && now - (datetime)PositionGetInteger(POSITION_TIME) >= InpMaxHoldMinutes * 60)
+      else if(HoldMinutes() > 0 && now - (datetime)PositionGetInteger(POSITION_TIME) >= HoldMinutes() * 60)
          why = "time exit at the grading horizon";
+      else if(InpTier1FlattenMin > 0 && Tier1Within(PositionGetString(POSITION_SYMBOL), InpTier1FlattenMin))
+         why = "tier-1 event within " + IntegerToString(InpTier1FlattenMin) + " min";
       if(why == "")
          continue;
       string sym = PositionGetString(POSITION_SYMBOL);
@@ -1220,6 +1430,173 @@ void ManageRisk()
          PrintFormat("%s: close #%I64u (%s) failed: %d %s", sym, tk, why, trade.ResultRetcode(),
                      trade.ResultRetcodeDescription());
      }
+  }
+
+//--- minutes a position may live: InpMaxHoldMinutes, or auto = horizon bars x decision timeframe; <= 0 = off
+int HoldMinutes()
+  {
+   if(InpMaxHoldMinutes < 0)
+      return 0;
+   if(InpMaxHoldMinutes > 0)
+      return InpMaxHoldMinutes;
+   return InpHorizonBars * PeriodSeconds(InpTriggerTF) / 60;
+  }
+
+//--- consecutive losing closed trades of this EA (most recent first, last 30 days)
+int LossStreak()
+  {
+   if(!HistorySelect(TimeCurrent() - 30 * 86400, TimeCurrent() + 60))
+      return 0;
+   int streak = 0;
+   for(int i = HistoryDealsTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = HistoryDealGetTicket(i);
+      if(tk == 0 || (ulong)HistoryDealGetInteger(tk, DEAL_MAGIC) != InpMagic)
+         continue;
+      long e = HistoryDealGetInteger(tk, DEAL_ENTRY);
+      if(e != DEAL_ENTRY_OUT && e != DEAL_ENTRY_OUT_BY)
+         continue;
+      double pnl = HistoryDealGetDouble(tk, DEAL_PROFIT) + HistoryDealGetDouble(tk, DEAL_SWAP) +
+                   HistoryDealGetDouble(tk, DEAL_COMMISSION);
+      if(pnl < 0)
+         streak++;
+      else
+         break;
+     }
+   return streak;
+  }
+
+int MinutesSinceLastClose(string sym)
+  {
+   if(!HistorySelect(TimeCurrent() - 3 * 86400, TimeCurrent() + 60))
+      return 999999;
+   for(int i = HistoryDealsTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = HistoryDealGetTicket(i);
+      if(tk == 0 || (ulong)HistoryDealGetInteger(tk, DEAL_MAGIC) != InpMagic || HistoryDealGetString(tk, DEAL_SYMBOL) != sym)
+         continue;
+      long e = HistoryDealGetInteger(tk, DEAL_ENTRY);
+      if(e != DEAL_ENTRY_OUT && e != DEAL_ENTRY_OUT_BY)
+         continue;
+      return (int)(((long)TimeCurrent() - HistoryDealGetInteger(tk, DEAL_TIME)) / 60);
+     }
+   return 999999;
+  }
+
+//--- ATR(14) on D1 above its 90th percentile of the last ~250 days
+bool HighVolRegime(string sym)
+  {
+   MqlRates r[];
+   ArraySetAsSeries(r, false);
+   int got = CopyRates(sym, PERIOD_D1, 1, 270, r);            // oldest first, closed bars only
+   if(got < 120)
+      return false;
+   int    p = 14, m = 0;
+   double tr[];
+   double atrs[];
+   double sum = 0;
+   ArrayResize(tr, got);
+   ArrayResize(atrs, got);
+   for(int i = 1; i < got; i++)
+     {
+      tr[i] = MathMax(r[i].high, r[i - 1].close) - MathMin(r[i].low, r[i - 1].close);
+      sum += tr[i];
+      if(i > p)
+         sum -= tr[i - p];
+      if(i >= p)
+         atrs[m++] = sum / p;
+     }
+   if(m < 60)
+      return false;
+   double cur = atrs[m - 1];
+   double srt[];
+   ArrayResize(srt, m);
+   ArrayCopy(srt, atrs, 0, 0, m);
+   ArraySort(srt);
+   return cur > srt[(int)MathFloor(0.9 * (m - 1))];
+  }
+
+//--- calendar helpers (UTC)
+datetime MakeUTC(int year, int mon, int day, int hour)
+  {
+   MqlDateTime d;
+   ZeroMemory(d);
+   d.year = year;
+   d.mon  = mon;
+   d.day  = day;
+   d.hour = hour;
+   return StructToTime(d);
+  }
+
+datetime LastSunday(int year, int mon)
+  {
+   datetime t = (mon == 12) ? MakeUTC(year + 1, 1, 1, 0) - 86400 : MakeUTC(year, mon + 1, 1, 0) - 86400;
+   MqlDateTime e;
+   TimeToStruct(t, e);
+   return t - e.day_of_week * 86400;
+  }
+
+datetime NthSunday(int year, int mon, int n)
+  {
+   datetime t = MakeUTC(year, mon, 1, 0);
+   MqlDateTime e;
+   TimeToStruct(t, e);
+   return t + ((7 - e.day_of_week) % 7 + 7 * (n - 1)) * 86400;
+  }
+
+bool UKSummer(datetime utc)        // BST: last Sunday of March 01:00 UTC .. last Sunday of October 01:00 UTC
+  {
+   MqlDateTime d;
+   TimeToStruct(utc, d);
+   return utc >= LastSunday(d.year, 3) + 3600 && utc < LastSunday(d.year, 10) + 3600;
+  }
+
+bool USSummer(datetime utc)        // EDT: second Sunday of March 07:00 UTC .. first Sunday of November 06:00 UTC
+  {
+   MqlDateTime d;
+   TimeToStruct(utc, d);
+   return utc >= NthSunday(d.year, 3, 2) + 7 * 3600 && utc < NthSunday(d.year, 11, 1) + 6 * 3600;
+  }
+
+bool IsLastBusinessDay(datetime utc)
+  {
+   MqlDateTime d, n;
+   TimeToStruct(utc, d);
+   datetime next = utc + 86400;
+   TimeToStruct(next, n);
+   while(n.day_of_week == 0 || n.day_of_week == 6)
+     {
+      next += 86400;
+      TimeToStruct(next, n);
+     }
+   return n.mon != d.mon;
+  }
+
+//--- "" or why this time of day is blocked for new entries (fix, 15:00 GMT, rollover, Tokyo open)
+string SessionBlockReason()
+  {
+   datetime utc = TimeGMT();
+   MqlDateTime g;
+   TimeToStruct(utc, g);
+   int mins = g.hour * 60 + g.min;
+   if(InpFixBlock)
+     {
+      int  fix = (UKSummer(utc) ? 15 : 16) * 60;               // 16:00 London
+      bool me  = IsLastBusinessDay(utc);
+      if(mins >= fix - (me ? 15 : 5) && mins < fix + (me ? 10 : 5))
+         return me ? "month-end WM/R fix window" : "WM/R 4pm London fix window";
+      if(mins >= 14 * 60 + 55 && mins < 15 * 60 + 5)
+         return "15:00 GMT data / option-expiry window";
+     }
+   if(InpRolloverBlock)
+     {
+      int roll = (USSummer(utc) ? 21 : 22) * 60;               // 17:00 New York
+      if(mins >= roll - 60 && mins < roll + 30)
+         return "rollover window (wide spreads, swap)";
+      if(g.hour == 0)
+         return "00:00 GMT Tokyo-open hour (wide spreads)";
+     }
+   return "";
   }
 
 string RiskStatus()
@@ -1276,7 +1653,7 @@ void ShowStatus(string msg)
    for(int i = 0; i < g_symCount; i++)
       wl += (i > 0 ? ", " : "") + g_syms[i];
    string board = ReadText(InpBridgeFolder + "\\control\\scoreboard.txt");
-   Comment("AI TriVote EA v3  |  ", (InpDryRun ? "DRY RUN" : "LIVE"), "\nWatchlist: ", wl, "\n", RiskStatus(), "\n", msg,
+   Comment("AI TriVote EA v4  |  ", (InpDryRun ? "DRY RUN" : "LIVE"), "\nWatchlist: ", wl, "\n", RiskStatus(), "\n", msg,
            "\nLast: ", g_lastMsg, "\n\n", board);
   }
 //+------------------------------------------------------------------+

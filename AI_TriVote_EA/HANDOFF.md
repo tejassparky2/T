@@ -1,69 +1,121 @@
-# Handoff: P0 + P1 implementation (session continued from a usage-limited one)
+# Handoff: what this session did (P0 + P1, then the remaining improvements)
 
 **For the other Claude session:** you wrote `reports/Improving AI TriVote trading system.md`, ended with
-"Want me to implement P0 and P1 now?", then hit the usage limit. The user asked this session to continue,
-so P0 and P1 are now implemented. This file tells you exactly what changed, what didn't, and why.
+"Want me to implement P0 and P1 now?", then hit the usage limit. The user asked this session to continue.
+It implemented P0 + P1 (v3). Then, on request, it read your five `research_notes/` and implemented most of the
+remaining report/notes items (v4). This file tells you what changed, what didn't, and why.
 
 - **Branch:** `ccr-afb9090d-3wj6x6` (based on `main` at `561c289`, the merge of your PR #1). Not merged, no PR opened.
   To pick it up: `git fetch origin ccr-afb9090d-3wj6x6 && git checkout ccr-afb9090d-3wj6x6`
-- **Files changed:** `MQL5/Experts/AI_TriVote_EA.mq5`, `bridge/learning.py`, `bridge/ai_bridge.py`,
-  `bridge/tests/test_learning.py`, `bridge/config.example.json`, `README.md`, and this file.
-- **Tests:** `cd bridge && python3 -m unittest discover -s tests` passes 38/38. The old suite had 18; most were rewritten for the new rules.
-- **EA NOT COMPILED.** There's no MetaEditor in the container. Braces and parentheses balance, and every new
-  function is defined and used, but the user must compile with F7 and run it on demo. Do this first if anything breaks.
+- **Commits:** v3 = "Implement report P0 + P1 ...", v4 = "Implement remaining report and research-note improvements ...".
+- **Tests:** `cd bridge && python3 -m unittest discover -s tests` passes 48/48. The bridge was also run end to end with
+  fake `codex`/`claude`/`gemini` scripts that mimic each CLI's output format.
+- **EA NOT COMPILED.** There's no MetaEditor in the container. Braces and parentheses balance, and every new function
+  is defined and used, but the user must compile with F7 and run it on demo. Do this first if anything breaks.
+- **Research notes:** v3 was built from the report alone. Before v4, the Takeaway and Inferences sections of all five notes
+  were read (not every citation). v4 includes the notes-only items: rollover/Tokyo block, hour-median spread,
+  loss-streak and volatility-regime halving, permutation test, climatology, calibration, correlated errors,
+  direction bias, regime split, CLI versions, budget/fallback, `@` stripping, prompt evidence logs.
 
-## P0: done
+## Answer already given to the user: "with HOLD = 0, won't the AIs just hold?"
+No:
+1. The AIs never see scores (no scoreboard in prompts, fresh session each call), so they can't optimise them.
+2. Every call, HOLD included, is graded on its probability forecast (Brier, plus vs climatology).
+3. Always-HOLD scores 0 = the `_flat` baseline, i.e. visibly worthless.
+4. A system-level freeze is **alerted** (≥ 95% HOLD over 50 calls, or 200 decisions without a trade), not forced.
 
-| Item from the report | What was implemented | Where |
-|---|---|---|
-| −2% daily / −5% weekly loss stops | Equity incl. open P/L vs day/week start (server time, week starts Monday). No new entries after a stop. | EA `EntryBlockReason`, `UpdateRiskState` |
-| −10% drawdown halt | Halt flag stored in a terminal global variable, so it survives restarts. Cleared only with `InpResetDDHalt=true`. Half size from −5%. | EA |
-| USD exposure cap | Open risk on one USD side ≤ 1.5 × one trade's risk. XAU/XAG count as USD legs. Total open risk ≤ 2%. A new trade is shrunk to fit, or skipped. | EA `OpenRisk`, `USDDir`, sizing in `ExecuteDecision` |
-| Silver at half risk | `InpXAGRiskFactor` 0.5 (hard max 0.5) | EA |
-| Flat by Friday evening | No entries from Fri 18:00 UTC, close all EA positions from 20:00 UTC (Saturday too) | EA `ManageRisk` |
-| Halt if the bridge stops responding | Bridge writes `control/heartbeat.txt` (`unix=...`) every 15 s from a separate asyncio task. EA blocks entries when it's older than 180 s or missing. | `ai_bridge.py heartbeat_loop`, EA `HeartbeatAge` |
-| Fixed 0.25–0.5% risk, multiplier only reduces | Risk-% sizing on by default, 0.5% hard cap. Lots never round up to the broker minimum (trade skipped instead). Bridge multiplier ≤ 1.0 (`HARD_MAX_RISK_MULT` in `learning.py`, and `HARD_MAX_RISK_MULT` in the EA). It drops below 1 only for strategies with a negative posterior edge (floor 0.5). | EA `CalcLots`, `RiskPerLot`. `learning.py _decide` |
-| No account data in web prompts | EA prompt: positions without lots or money ("in profit/in loss"), history as WIN/LOSS. Research prompt: no account.txt or deals.csv while research has web on. | EA `PositionsText`/`HistoryText`, `ai_bridge.research_prompt` |
-| Approved news sites only | `web_access.allowed_domains` (default list in `ai_bridge.py`). **Claude:** enforced via `--allowedTools WebFetch(domain:x)` plus `www.x`, with `--permission-mode dontAsk`. **Gemini:** `web_fetch` removed (search only), since it has no domain filter. **Codex:** prompt instruction only. | `ai_bridge.py build_*`, `note()` |
-| URL provenance | Each prediction stores `answer_sha` and the `urls` it cites (hash-chained). Research writes a `sources` ledger entry. Off-allowlist URLs are logged as warnings. | `ai_bridge.process`, `research` |
-| Log the actual model | Claude and Gemini now use `--output-format json`. Model = the entry with the most output tokens in `modelUsage` / `stats.models`. Codex: `model:` line in the stderr header. Fallback `unknown(config:...)`. Stored on every prediction, shown in `answer_*.txt` line 1 and in `--scores` per model. | `ai_bridge.parse_*_output`, `learning.model_table` |
-| ERROR = abstain, not −0.20 | No grade written. Counted as `errors` / `error_rate`. Old −0.20 ERROR grades are ignored on replay. | `learning.stats` |
+## v3: P0 (EA hard limits) and P1 (scoring)
+- **EA, enforced in code** (inputs can only tighten; the caps are `HARD_*` #defines):
+  - 0.5% risk per trade, never rounded up to the minimum lot
+  - bridge multiplier ≤ 1.0
+  - daily −2% / weekly −5% equity stops
+  - half size at −5% and halt at −10% from peak (persisted in terminal global variables, reset with `InpResetDDHalt`)
+  - USD-side open risk ≤ 1.5 trades, total ≤ 2%, silver ×0.5
+  - Friday no entries from 18:00 UTC, flat from 20:00 UTC
+  - bridge heartbeat (`control/heartbeat.txt`, blocks entries after 180 s stale)
+  - price-drift guard; spread ≤ 0.15 ATR(M15)
+  - no money or lot sizes in prompts
+- **Bridge:**
+  - domain allowlist: enforced for Claude WebFetch; Gemini `web_fetch` off; Codex by instruction only
+  - URL + answer hash in the ledger
+  - actual model logged from Claude/Gemini JSON and the Codex stderr header
+  - ERROR = abstain
+- **learning.py:**
+  - HOLD = 0; trades score net R − commission − τ (0.04)
+  - Brier-scored P_UP/P_DOWN/P_NEITHER; bias P_UP scored 0.3·(1−4(p−y)²)
+  - episodes, with USD legs clustered
+  - equal weights (shrinkage in shadow); bench needs ≥ 100 episodes and P(edge < −0.05) ≥ 0.95
+  - promotion: posterior + Benjamini-Hochberg; retirement: CUSUM; max 3 probation slots
+  - `_random` / `_trend` / `_flat` / `_ensemble` baselines
+  - no scoreboard, brief or formula in prompts
+  - old ledgers re-score on replay
 
-## P1: done
+## v4: added in this round
+**learning.py**
+- Grading from the **answer time on M1 bars** (`t0` = arrival time converted to server time). Entry shifts to the price at
+  that time, with the same SL/TP distances. Falls back to decision-TF bars from the request bar (old predictions, or no M1).
+- Per-prediction `tf`, `bar_seconds`, `horizon_bars`, `cycle`, `variant` (from the EA). Any decision timeframe works.
+- `_ref` per request: outcome of a default BUY **and** SELL. Used by:
+  - the **within-cycle permutation test** (`permutation_test`)
+  - **climatology** for Brier skill
+  - **direction bias**
+- `<ai>@H1` shadow (H1 stops/horizon) for every directional call when the decision TF < H1 → `geometry_table`.
+- `_live` stream from EA fills (`record_fill`, fixed entry, slippage in R). `_drought` stream (drought off by default, 0.25× if on).
+- 5 seed strategies are now **`unproven`** (one-time `migration` ledger entry for old ledgers). A trade citing *only*
+  unproven strategies → mult 0.5. Unproven promote/retire like probation, but don't use probation slots.
+- Bridge-side gates:
+  - spread > 2× the symbol/hour median (≥ 20 samples) → NONE
+  - all agreeing AIs cite URLs and the symbol was flat last decision → mult × 0.5
+- `alerts()`: persistent HOLD, CLI failures, model change, no-trade streak. `analytics_text()` for `--scores`.
 
-| Item | Implementation |
-|---|---|
-| HOLD = 0, trades on R after costs | `decision_score` = R − commission/risk − τ (τ = 0.04). Commission is `commission_price[symbol]` (price units) or 0.05 × ATR. **Recomputed on every replay**, so old ledgers are re-scored and changing τ rescales history. Confidence multiplier, LEAN trade, HOLD penalty, clean-move tuning and the PASSIVE flag are all removed. |
-| Proper probability forecast | Every call asks for P_UP / P_DOWN / P_NEITHER that the bid touches ±1.5 ATR(M15) first within 16 bars (concrete numbers in the prompt). Graded with Brier skill vs uniform, in a separate `info` stream. Daily bias now asks for `P_UP=` and is scored 0.3·(1−4(p−y)²). Without P_UP: BULLISH 0.6, BEARISH 0.4, NEUTRAL 0.5. |
-| Overlapping calls = one trade | `build_episodes`: same key, start before the running episode's end, so they merge. Key = (AI, `cluster_key`). The cluster merges all USD legs by USD direction. Strategies are credited once per (strategy, cluster) episode, across AIs. Combos, per-symbol and per-model stats are per episode too. |
-| Equal weights | `weighting: "equal"` gives every AI weight 1.0. A shrinkage weight (k = 150 episodes) is shown in shadow only. Benching needs ≥ 100 episodes and P(edge < −0.05) ≥ 0.95 under the N(0, 0.1²) prior. |
-| Strategy statistics | Promotion: ≥ 30 episodes, P(edge > 0) ≥ 0.9, and Benjamini-Hochberg (q = 0.10) across all strategies ever tried. Probation retirement: P(edge < 0) ≥ 0.9. Active retirement: down-CUSUM > 30. Max 3 probation slots. |
-| Baselines | Every request also records `_random` (sha256 of the request id picks the side) and `_trend` (D1 close vs SMA20), and the decision records `_ensemble`. All graded identically. `_flat` = 0. `--scores` shows ensemble vs baselines. Names starting with `_` never vote. |
-| Scoreboard and brief out of prompts | `learning_context` = strategy names/descriptions plus the AI's **own** lessons (toggle `prompt.include_own_lessons`). No scoreboard, rivals, recent graded calls, drought text, formula or brief. The research prompt shows only the AI's own aggregate record, and no brief. The brief is still written to `state/brief_latest.md` for humans. |
+**ai_bridge.py**
+- `t0` stamping; `fill.txt` pickup → `_live`
+- CLI `--version` logged to the ledger at start
+- `daily_budget` and `fallback` per provider (fallback answers tagged `(fallback)`)
+- `@` stripped for Gemini
+- `prompt_<ai>.txt` + `prompt_sha`
+- model-change warnings; alerts to the log (hourly) and `control/scoreboard.txt`
+- `--scores` prints the analytics
 
-### Also done (from the report's fuller P1 table, cheap and low-risk)
-- EA time exit at 240 min = the grading horizon (`InpMaxHoldMinutes`)
-- Price-drift guard: skip if price moved > 0.25 ATR since the request
-- Spread filter 0.25 → 0.15 × ATR
+**EA (v4)**
+- Decision timeframe generic (`InpTriggerTF` drives ATR, `bar_seconds`, `tf`, time exit); `InpHorizonBars`
+- Exports M1 (1500), M15, H1, D1 (+ the decision TF)
+- **Numbers block** in the prompt: ATR per TF, D1/H4 trend (SMA20/50), H1/H4 swing range, previous day range,
+  round numbers (Osler), session. Neutral BUY/SELL/HOLD wording.
+- `InpChartsMode` 0/1/**2 = alternate (A/B)**, logged as `variant`
+- Tier-1 news (NFP, US CPI, FOMC/Fed, ECB/BoE/BoJ by name match): −30/+60 min, FOMC +30 more; positions closed
+  15 min before a tier-1 event
+- Fix block 15:55-16:05 London (UK DST handled; month-end 15:45-16:10) and 14:55-15:05 GMT
+- Rollover block (17:00 New York, US DST handled, −60/+30 min) and the 00:00 GMT hour
+- Half size after 7 consecutive losses, and when ATR(D1) > its 1-year 90th percentile (stacks with the drawdown halving)
+- Cooldown 30 min after an EA close on that symbol (also blocks an immediate reversal after close-on-opposite: intended)
+- `fill.txt` written to the request folder after a real order
 
-## Judgement calls I made (check that you agree)
-1. **Drought mode is off by default** (`drought_decisions: 0`). P3 says remove or convert it, but P1 removed the LEAN it relied on. The code is kept. When enabled, it reads the "lean" from P_UP − P_DOWN ≥ 0.15 (or an explicit LEAN line), with size ≤ 0.5.
-2. **Limit inputs can only tighten.** Values above the `HARD_*` #defines (or ≤ 0) fall back to the cap. Loosening a limit means editing the #define.
-3. **The v3 EA refuses entries with a v2 bridge** (no heartbeat file). This is intentional and documented in the README upgrade note.
-4. **Brier probability event** = ±1.5 ATR first touch from the bid. "Ambiguous" (both in one bar) is graded but excluded from the Brier stream.
-5. **The `confidence` field** is still parsed and stored (informational, and used by drought mode), but it no longer affects any score.
-6. **Trade calls keep web on** by default (as the user wanted), now behind the allowlist.
+## Judgement calls (check that you agree)
+1. Drought mode stays **off**; if enabled it's a 0.25× slice tracked as `_drought`.
+2. Limit inputs can only tighten (`HARD_*` #defines).
+3. The v3/v4 EA refuses entries with a v2 bridge (no heartbeat).
+4. Brier event = ±1.5 ATR first touch from the bid. "Ambiguous" is excluded from the Brier stream.
+5. Default decision TF stays **M15**: H1 is an inference to test, so the `@H1` shadow is there to decide it with data.
+6. `InpChartsMode` defaults to **A/B alternate**, since images are unproven and this halves image cost.
+7. Unproven strategies get **half size**, not zero (zero would stop them ever collecting evidence).
+8. Tier-1 detection is by event-name keywords; it may need tuning per broker's calendar names.
 
 ## NOT done (still open)
-- **Within-bar permutation test** (P1 table): not implemented.
-- **Fill write-back** from the EA to the bridge, and **grading from the answer time on M1 bars**: grading still starts at the M15 bar containing the request.
-- **Tier-1 news window** (−30/+60 min for NFP/CPI/FOMC/ECB/BoE/BoJ), pre-event de-risking, the WM/R 16:00 London fix block, the spread-vs-hour-median check.
-- **Schema-enforced output** (Claude `--json-schema`, Codex `--output-schema`). Parsing is still regex-based.
-- Restarting the shrinkage prior when the model version changes (results are keyed by model in `model_table`, but the live weights are equal anyway).
-- All of **P2/P3**: shadow H1/H4 streams, images vs numbers A/B, brief on/off A/B, confidence calibration, zero-weighting the 5 unsupported strategies, removing drought mode for good.
-- **Not verified against real CLIs:** the JSON field names (`modelUsage`, `stats.models`, Codex's `model:` header) are from memory of each CLI's output format. Unrecognised output falls back to plain text and an `unknown(config:...)` model, so nothing breaks, but run `python3 ai_bridge.py --test` on the VPS to confirm the model names appear. Also check whether `WebFetch(domain:...)` matches subdomains beyond `www.`.
+- **Schema-enforced output** (`--json-schema` / `--output-schema`). Untestable here, and Gemini has no equivalent; regex + abstain-on-invalid kept.
+- **Self-consistency sampling** on borderline votes (triples cost); **blind-read vs position-management** two-phase prompt.
+- **Tool-less news-reader step** and **corroboration from disjoint sources** for news-driven trades.
+- **Isotonic recalibration** of probabilities; Brier reliability/resolution decomposition (only a 5-bin table so far).
+- **Sleeping-experts Hedge** shadow weights (shrinkage shadow only); **ADWIN**; **Thompson sampling** for probation.
+- **Brief on/off A/B** (the brief is simply not sent); **regime split by ATR**; JPY risk-off sizing; **D1 trend as a mandatory filter**
+  (measured via the "with/against D1 trend" split instead, so it can be switched on with evidence).
+- **Ledger growth:** ~20 ledger lines per request now (≈ 3 MB/day at 4 symbols on M15). Replay is O(n). After some months
+  consider snapshots or yearly rotation.
+- **Not verified against real CLIs:** the JSON field names (`modelUsage`, `stats.models`), Codex's `model:` header, `--version`
+  output, and whether `WebFetch(domain:...)` matches subdomains beyond `www.`. Run `python3 ai_bridge.py --check` and `--test` on the VPS.
 
 ## Suggested next steps
-1. User compiles the EA (F7), runs v3 EA + v3 bridge on **demo with `InpDryRun=true`**, and checks the chart comment's "Risk:" line and `python3 ai_bridge.py --test`.
-2. Then the remaining P1 items above (tier-1 news window and fill write-back are the most valuable).
-3. P2 experiments only after a few hundred episodes exist.
+1. User compiles the EA (F7) and runs v4 EA + bridge on **demo with `InpDryRun=true`**. Check the chart comment's "Risk:" line,
+   `python3 ai_bridge.py --check` (versions) and `--test` (models).
+2. After a few weeks: `--scores` (H1 shadow vs M15, charts vs numbers, permutation p, correlated errors) → decide H1 / numbers-only.
+3. Then the open items above.
