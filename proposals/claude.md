@@ -16,7 +16,7 @@
 > deterministic execution with hard risk limits in code → deterministic trade candidates → AIs as independent judges and researchers, not traders → every approach graded identically, forward-only → changes promoted only with evidence, with full notes and rollback.
 
 On top of that, the owner asked for **an intelligent multi-strategy system with ML, reinforcement learning and LLMs, not one strategy**. My branch now has it, in shadow:
-- a library of strategies plus the AI vote as arms
+- a stacked library of 18 arms (14 strategies, 3 confluence arms, the AI vote)
 - an **RL contextual bandit** that learns which arm works in which market regime
 - an **ML meta-model** that predicts each candidate's net result after costs
 
@@ -29,10 +29,10 @@ My proposal is how to get there **from the code that exists today**, so the owne
 | Layer | What it does | Status on my branch |
 |---|---|---|
 | **1. Execution & risk (MT5 EA)** | Owns sizing, stops, exits and all hard limits: 0.5%/trade cap, daily −2%, weekly −5%, drawdown −5% half size / −10% halt, USD-cluster and total-risk caps, silver ×0.5, Friday flat, tier-1 news / fix / rollover blocks, heartbeat halt, time exit = grading horizon, drift guard, fill write-back | **Done (v4)**, not compiled yet |
-| **2. Strategy library** | 5 deterministic strategies (trend pullback, 20-bar breakout, mean reversion, H1 momentum, round-number break) plus the AI vote as a 6th arm. No signal = flat, which is a valid decision | **Done (v8)**, `adaptive.py` |
+| **2. Strategy library** | **18 arms:** 14 deterministic strategies in 4 families (trend, breakout, reversion, levels), 3 **stacked confluence** arms (2+ / 3+ strategies agree, or strategies + AI vote agree) and the AI vote. No signal = flat, which is a valid decision | **Done (v8-v9)**, `adaptive.py` |
 | **3. AI judges** | 3 independent models get *numbers* (and optionally charts, A/B tested). Each returns P(up/down/neither), APPROVE / HALF / VETO, and the strategy cited. They never see scores, rivals or a shared brief. The direct BUY/SELL vote keeps running in shadow | Direct vote, probabilities, independence: **done**. Judge/veto mode: **to build** |
 | **4. Evidence engine** | Hash-chained ledger and every arm graded identically. Net R after costs, HOLD = 0, Brier vs climatology, episodes with USD clustering, null baselines, live fills, permutation test, correlated-error and bias checks, per-model results | **Done (v3-v6)**, 67 unit tests |
-| **4b. Adaptive brain** | **RL:** contextual bandit (Thompson sampling, skeptical hierarchical prior) learns which arm to trust in which regime (trend × volatility). **ML:** ridge meta-model predicts each candidate's net R after costs from context and AI probabilities, trained walk-forward. Both record their pick before the outcome and are graded per regime | **Done (v8)**, in shadow; auto-entered as challengers |
+| **4b. Adaptive brain** | **RL:** contextual bandit (Thompson sampling, skeptical prior with a family → arm → regime hierarchy) learns which arm to trust in which regime (trend × volatility). **ML:** ridge meta-model predicts each candidate's net R after costs from context, **how many strategies agree or disagree**, and AI probabilities, trained walk-forward. Both record their pick before the outcome and are graded per regime | **Done (v8)**, in shadow; auto-entered as challengers |
 | **5. Champion / challenger** | The live settings change only through a bounded menu, forward-only paired tests, and a bar that rises with every idea tried. Auto or manual merge, `--revert` | **Done (v5)**. `decision_source` (vote / bandit / meta) is on the menu: **the system itself decides when the learned brain beats the AI vote** (v8) |
 | **6. Research notebook** | Append-only notes: observation → hypothesis → challenger id → result → decision. Failed ideas are kept. The AIs read it only in daily research. They propose challengers, never live changes | Own lessons + challenger log: **done**. Structured notebook: **to build** (P2) |
 | **7. Offline rule lab** | AIs propose *coded* rule changes, tested walk-forward on years of history (rules only, so LLM memory can't leak in), then entered as forward challengers | **Later** (P3); Gemini's `quant_lab.py` is a starting point |

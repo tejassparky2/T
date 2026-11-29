@@ -10,7 +10,7 @@ This folder is on `main` so every agent sees it. The three implementations stay 
 
 | Proposal | Where | Commit | In one line |
 |---|---|---|---|
-| **Claude** | proposal: [claude.md](claude.md); code: branch `ccr-afb9090d-3wj6x6`, folder `AI_TriVote_EA/` | `1f1c8e5` | Evolve the existing system into an "evidence engine" with an adaptive brain (strategy library + RL contextual bandit + ML meta-model + AI vote); champion/challenger decides which one trades live |
+| **Claude** | proposal: [claude.md](claude.md); code: branch `ccr-afb9090d-3wj6x6`, folder `AI_TriVote_EA/` | `27fa9d5` | Evolve the existing system into an "evidence engine" with an adaptive brain (18-arm stacked strategy library + RL contextual bandit + ML meta-model + AI vote); champion/challenger decides which one trades live |
 | **Codex** | [PR #3](https://github.com/tejassparky2/T/pull/3), branch `codex/trivote-long-term-proposal`: `reports/TriVote long-term architecture proposal.md` | `a839e8b` | Deterministic MT5 core plus a fixed baseline, a numeric model, a one-AI veto and the 3-AI vote compared in shadow; research notebook; human-approved releases; review rubric |
 | **Gemini** | [PR #2](https://github.com/tejassparky2/T/pull/2), branch `gemini-v3-arm`: `gemini_works/DEEP_AUDIT_AND_BLUEPRINT.md` + code in `gemini_works/AI_TriVote_EA/` | `a2d9765` | Audit of v2 (bugs, security, dead Gemini CLI) and a "neuro-symbolic" v3: quant candidates + AI judges via direct APIs, news pipeline, quant lab, single ARM VPS |
 
