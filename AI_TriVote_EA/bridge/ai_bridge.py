@@ -1,104 +1,80 @@
 """
-AI TriVote bridge  -  MT5 EA  <->  ChatGPT / Claude / Gemini chat websites (no API keys)
+AI TriVote bridge  -  MT5 EA  <->  Codex CLI (ChatGPT) / Claude Code (Claude) / Gemini CLI (Gemini)
+
+No API keys and no browser: each AI is asked through its official command-line tool, logged in
+with your normal ChatGPT / Claude / Google account (same subscription as the chat apps).
 
 How it works
 ------------
-1. The MT5 EA writes a request folder into  <MT5 data folder>\\MQL5\\Files\\AIBridge\\<id>\\
+1. The MT5 EA writes a request folder into  <MT5 data folder>/MQL5/Files/AIBridge/<id>/
        prompt.txt, request.txt, 1_<SYM>_M15.png, 2_..._H1.png, 3_..._H4.png, 4_..._D1.png, ready.flag
-2. This script watches that folder. For every new request it opens a NEW chat in each of the
-   three sites (in a real Chrome window where you are logged in), pastes the 4 chart images and the
-   prompt, presses send, waits for the full answer and extracts:
-       DECISION / CONFIDENCE / STOP_LOSS / TAKE_PROFIT
-3. It writes  response.txt  (one line per AI) which the EA reads and turns into a 2-of-3 vote.
+2. This script watches that folder and, for each new request, runs the three CLIs in parallel
+   (each one a fresh conversation) with the 4 chart images + the prompt.
+3. It extracts DECISION / CONFIDENCE / STOP_LOSS / TAKE_PROFIT from each answer and writes
+   response.txt (one line per AI). The EA reads it and trades on a 2-of-3 vote.
 
 Usage
 -----
-    python ai_bridge.py --login      # first time: log in to ChatGPT, Claude and Gemini, then press Enter
-    python ai_bridge.py              # normal run (leave it running next to MT5)
-    python ai_bridge.py --test       # send a dummy prompt to all three, print the votes, exit
+    python3 ai_bridge.py --check     # are the 3 CLIs installed?  is the MT5 folder found?
+    python3 ai_bridge.py --test      # ask all 3 a tiny test question, print their votes
+    python3 ai_bridge.py             # normal run (leave it running next to MT5)
+
+Only the Python standard library is used (Python 3.9+).
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import base64
+import glob
 import json
 import logging
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-from playwright.async_api import BrowserContext, Page, async_playwright
-
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
-
 log = logging.getLogger("ai_bridge")
 
-# --------------------------------------------------------------------------------------------
-# Site definitions. These websites change their HTML from time to time - if one AI stops
-# working, update the selectors in config.json ("providers" section overrides these defaults).
-# Each entry is a list of CSS selectors tried in order.
-# --------------------------------------------------------------------------------------------
-DEFAULT_PROVIDERS: dict[str, dict] = {
-    "chatgpt": {
-        "enabled": True,
-        "url": "https://chatgpt.com/",
-        "input": ["#prompt-textarea", "div.ProseMirror[contenteditable='true']", "div[contenteditable='true']"],
-        "file_input": ["input[type='file'][accept*='image']", "input[type='file']"],
-        "send": ["button[data-testid='send-button']", "#composer-submit-button", "button[aria-label*='Send']"],
-        "stop": ["button[data-testid='stop-button']", "button[aria-label*='Stop']"],
-        "response": ["div[data-message-author-role='assistant']"],
-        "upload_method": "file_input",
-    },
-    "claude": {
-        "enabled": True,
-        "url": "https://claude.ai/new",
-        "input": ["div.ProseMirror[contenteditable='true']", "div[contenteditable='true']"],
-        "file_input": ["input[data-testid='file-upload']", "input[type='file']"],
-        "send": ["button[aria-label='Send message']", "button[aria-label*='Send']"],
-        "stop": ["button[aria-label='Stop response']", "button[aria-label*='Stop']"],
-        "response": ["div.font-claude-response", "div.font-claude-message", "div[data-is-streaming]"],
-        "upload_method": "file_input",
-    },
-    "gemini": {
-        "enabled": True,
-        "url": "https://gemini.google.com/app",
-        "input": ["rich-textarea div[contenteditable='true']", "div.ql-editor[contenteditable='true']",
-                  "div[contenteditable='true']"],
-        "file_input": ["input[type='file']"],
-        "send": ["button[aria-label*='Send']", "button.send-button"],
-        "stop": ["button[aria-label*='Stop']"],
-        "response": ["message-content", "model-response"],
-        "upload_method": "paste",
-    },
-}
-
-DEFAULT_CONFIG = {
-    # Full path to MT5:  File -> Open Data Folder -> MQL5\Files\AIBridge
-    "bridge_dir": r"C:\Users\Administrator\AppData\Roaming\MetaQuotes\Terminal\YOUR_TERMINAL_ID\MQL5\Files\AIBridge",
-    # Chrome profile used by the bridge (keeps you logged in between restarts)
-    "browser_profile_dir": str(HERE / "chrome_profile"),
-    # "chrome" = installed Google Chrome (recommended), "msedge" = Edge, "" = Playwright Chromium
-    "browser_channel": "chrome",
-    # Optional: attach to a Chrome you started yourself with --remote-debugging-port=9222
-    # e.g. "http://127.0.0.1:9222". Leave empty to let the bridge start Chrome.
-    "cdp_url": "",
+DEFAULT_CONFIG: dict = {
+    # Full path to <MT5 data folder>/MQL5/Files/AIBridge.  Leave "" to auto-detect
+    # (searches the Wine prefix ~/.mt5 on Linux, %APPDATA%\MetaQuotes on Windows).
+    "bridge_dir": "",
     "poll_seconds": 2,
-    "upload_wait_seconds": 6,
     "answer_timeout_seconds": 300,
-    "answer_stable_seconds": 6,
     "max_request_age_seconds": 900,
-    "providers": {},
+    "providers": {
+        "chatgpt": {
+            "enabled": True,
+            "bin": "codex",            # full path if it is not on PATH
+            "model": "",               # "" = Codex default (its strongest model)
+            "extra_args": ["-c", "model_reasoning_effort=\"high\""],
+        },
+        "claude": {
+            "enabled": True,
+            "bin": "claude",
+            "model": "opus",           # alias for the latest Opus model
+            "extra_args": [],
+        },
+        "gemini": {
+            "enabled": True,
+            "bin": "gemini",
+            "model": "",               # "" = Gemini CLI default; see `gemini --list-models`
+            "extra_args": [],
+        },
+    },
 }
 
 DECISION_RE = re.compile(r"DECISION\s*[:\-]\s*\**\s*(BUY|SELL|HOLD)", re.I)
 CONF_RE = re.compile(r"CONFIDENCE\s*[:\-]\s*\**\s*(\d{1,3})", re.I)
 SL_RE = re.compile(r"STOP[_\s]*LOSS\s*[:\-]\s*\**\s*([0-9]+(?:[.,][0-9]+)?)", re.I)
 TP_RE = re.compile(r"TAKE[_\s]*PROFIT\s*[:\-]\s*\**\s*([0-9]+(?:[.,][0-9]+)?)", re.I)
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 # --------------------------------------------------------------------------------------------
@@ -106,12 +82,34 @@ def load_config() -> dict:
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     if CONFIG_PATH.exists():
         with open(CONFIG_PATH, encoding="utf-8") as f:
-            cfg.update(json.load(f))
-    providers = json.loads(json.dumps(DEFAULT_PROVIDERS))
-    for name, override in (cfg.get("providers") or {}).items():
-        providers.setdefault(name, {}).update(override)
-    cfg["providers"] = providers
+            user = json.load(f)
+        for name, override in (user.pop("providers", None) or {}).items():
+            cfg["providers"].setdefault(name, {}).update(override)
+        cfg.update(user)
     return cfg
+
+
+def find_bridge_dir(cfg: dict) -> Path | None:
+    if cfg.get("bridge_dir"):
+        return Path(os.path.expanduser(cfg["bridge_dir"]))
+    patterns = []
+    if os.name == "nt":
+        patterns.append(os.path.join(os.environ.get("APPDATA", ""), "MetaQuotes", "Terminal", "*", "MQL5", "Files"))
+    else:
+        home = os.path.expanduser("~")
+        for prefix in [os.environ.get("WINEPREFIX", ""), f"{home}/.mt5", f"{home}/.wine"]:
+            if prefix:
+                patterns.append(f"{prefix}/drive_c/Program Files/MetaTrader 5*/MQL5/Files")
+                patterns.append(f"{prefix}/drive_c/users/*/AppData/Roaming/MetaQuotes/Terminal/*/MQL5/Files")
+    found = [Path(p) for pat in patterns for p in glob.glob(pat)]
+    if not found:
+        return None
+    # prefer a terminal that already has an AIBridge folder (= the EA has run there)
+    with_bridge = [p for p in found if (p / "AIBridge").exists()]
+    pick = max(with_bridge or found, key=lambda p: p.stat().st_mtime)
+    if len(found) > 1:
+        log.info("Several MT5 data folders found, using %s (set bridge_dir in config.json to override)", pick)
+    return pick / "AIBridge"
 
 
 def parse_answer(text: str) -> tuple[str, int, float, float]:
@@ -130,254 +128,105 @@ def parse_answer(text: str) -> tuple[str, int, float, float]:
 
 
 # --------------------------------------------------------------------------------------------
-class ChatSite:
-    """Drives one chat website in its own browser tab."""
+# One builder per CLI: returns (argv, stdin_text, file_to_read_answer_from_or_None)
+# --------------------------------------------------------------------------------------------
+NO_TOOLS_NOTE = ("You are answering a trading bot. Do not run commands, do not edit files and do not "
+                 "browse; just analyse and answer.\n\n")
 
-    def __init__(self, name: str, spec: dict, page: Page, cfg: dict):
-        self.name, self.spec, self.page, self.cfg = name, spec, page, cfg
 
-    async def _first(self, key: str, timeout: float = 30, visible: bool = True):
-        """Return the first selector of spec[key] that matches, waiting up to timeout seconds."""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            for sel in self.spec[key]:
-                loc = self.page.locator(sel)
-                try:
-                    if await loc.count() > 0:
-                        if not visible or await loc.first.is_visible():
-                            return sel
-                except Exception:
-                    pass
-            await asyncio.sleep(0.5)
-        return None
+def build_codex(spec: dict, workdir: Path, prompt: str, images: list[Path]):
+    out = workdir / "_codex_last.txt"
+    argv = [spec["bin"], "exec", "--skip-git-repo-check", "--ephemeral",
+            "--sandbox", "read-only", "--color", "never",
+            "-C", str(workdir), "-o", str(out)]
+    if spec.get("model"):
+        argv += ["-m", spec["model"]]
+    argv += list(spec.get("extra_args") or [])
+    argv += [f"--image={p}" for p in images]
+    # no positional prompt -> codex reads it from stdin
+    head = NO_TOOLS_NOTE + ("The 4 chart screenshots are attached to this message.\n\n" if images else "")
+    return argv, head + prompt, out
 
-    async def _any_visible(self, key: str) -> bool:
-        for sel in self.spec.get(key, []):
-            try:
-                loc = self.page.locator(sel)
-                if await loc.count() > 0 and await loc.first.is_visible():
-                    return True
-            except Exception:
-                pass
-        return False
 
-    async def _responses(self) -> list[str]:
-        for sel in self.spec["response"]:
-            loc = self.page.locator(sel)
-            n = await loc.count()
-            if n:
-                return [await loc.nth(i).inner_text() for i in range(n)]
-        return []
+def build_claude(spec: dict, workdir: Path, prompt: str, images: list[Path]):
+    argv = [spec["bin"], "-p", "--output-format", "text", "--no-session-persistence",
+            "--tools", "Read", "--allowedTools", "Read", "--permission-mode", "dontAsk"]
+    if spec.get("model"):
+        argv += ["--model", spec["model"]]
+    argv += list(spec.get("extra_args") or [])
+    head = ""
+    if images:
+        head = ("First use the Read tool to look at these 4 chart screenshot files (they are images):\n"
+                + "\n".join(f"  {p}" for p in images)
+                + "\nDo not use any other tool.\n\n")
+    return argv, head + prompt, None
 
-    # ---- image upload -------------------------------------------------------------------
-    async def _upload_file_input(self, images: list[Path]) -> bool:
-        sel = await self._first("file_input", timeout=5, visible=False)
-        if not sel:
-            return False
-        try:
-            await self.page.locator(sel).first.set_input_files([str(p) for p in images])
-            return True
-        except Exception as e:
-            log.debug("%s file_input failed: %s", self.name, e)
-            return False
 
-    async def _upload_paste(self, input_sel: str, images: list[Path]) -> bool:
-        files = [{"name": p.name, "b64": base64.b64encode(p.read_bytes()).decode()} for p in images]
-        js = """
-        ([sel, files]) => {
-          const el = document.querySelector(sel);
-          if (!el) return false;
-          el.focus();
-          const dt = new DataTransfer();
-          for (const f of files) {
-            const bin = atob(f.b64); const arr = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-            dt.items.add(new File([arr], f.name, {type: 'image/png'}));
-          }
-          el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true}));
-          return true;
-        }"""
-        try:
-            return bool(await self.page.evaluate(js, [input_sel, files]))
-        except Exception as e:
-            log.debug("%s paste upload failed: %s", self.name, e)
-            return False
+def build_gemini(spec: dict, workdir: Path, prompt: str, images: list[Path]):
+    head = NO_TOOLS_NOTE
+    if images:
+        # @file references are expanded by Gemini CLI (files must be inside the working directory)
+        head += "Chart screenshots: " + " ".join(f"@{p.name}" for p in images) + "\n\n"
+    argv = [spec["bin"], "--skip-trust", "--output-format", "text"]
+    if spec.get("model"):
+        argv += ["-m", spec["model"]]
+    argv += list(spec.get("extra_args") or [])
+    argv += ["-p", head + prompt]
+    return argv, "", None
 
-    async def _upload_drop(self, input_sel: str, images: list[Path]) -> bool:
-        files = [{"name": p.name, "b64": base64.b64encode(p.read_bytes()).decode()} for p in images]
-        js = """
-        ([sel, files]) => {
-          const el = document.querySelector(sel);
-          if (!el) return false;
-          const dt = new DataTransfer();
-          for (const f of files) {
-            const bin = atob(f.b64); const arr = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-            dt.items.add(new File([arr], f.name, {type: 'image/png'}));
-          }
-          for (const t of ['dragenter', 'dragover', 'drop'])
-            el.dispatchEvent(new DragEvent(t, {dataTransfer: dt, bubbles: true, cancelable: true}));
-          return true;
-        }"""
-        try:
-            return bool(await self.page.evaluate(js, [input_sel, files]))
-        except Exception:
-            return False
 
-    # ---- text entry ---------------------------------------------------------------------
-    async def _type_prompt(self, input_sel: str, prompt: str):
-        box = self.page.locator(input_sel).first
-        await box.click()
-        js = """
-        ([sel, text]) => {
-          const el = document.querySelector(sel);
-          el.focus();
-          const dt = new DataTransfer();
-          dt.setData('text/plain', text);
-          el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true}));
-        }"""
-        await self.page.evaluate(js, [input_sel, prompt])
-        await asyncio.sleep(1)
-        current = (await box.inner_text()).strip()
-        if len(current) < min(50, len(prompt) // 2):
-            # paste was ignored by the editor -> fall back to typing it in one go
-            await box.click()
-            await self.page.keyboard.insert_text(prompt)
-            await asyncio.sleep(1)
+BUILDERS = {"chatgpt": build_codex, "claude": build_claude, "gemini": build_gemini}
 
-    async def _send(self, input_sel: str):
-        # wait until the send button is enabled (image uploads finished)
-        deadline = time.time() + 90
-        while time.time() < deadline:
-            for sel in self.spec["send"]:
-                btn = self.page.locator(sel)
-                try:
-                    if await btn.count() and await btn.first.is_visible() and await btn.first.is_enabled():
-                        await btn.first.click()
-                        return
-                except Exception:
-                    pass
-            await asyncio.sleep(1)
-        log.warning("%s: send button not found/enabled, pressing Enter", self.name)
-        await self.page.locator(input_sel).first.press("Enter")
 
-    # ---- main entry ---------------------------------------------------------------------
-    async def ask(self, prompt: str, images: list[Path]) -> str:
-        await self.page.bring_to_front()
-        await self.page.goto(self.spec["url"], wait_until="domcontentloaded")
-        input_sel = await self._first("input", timeout=60)
-        if not input_sel:
-            raise RuntimeError(f"{self.name}: chat box not found - are you logged in? (run --login)")
+async def run_cli(name: str, spec: dict, workdir: Path, prompt: str, images: list[Path], timeout: int) -> str:
+    builder = BUILDERS[spec.get("type", name)]
+    argv, stdin_text, out_file = builder(spec, workdir, prompt, images)
+    exe = shutil.which(argv[0]) or argv[0]
+    argv[0] = exe
+    log.info("%s: asking...", name)
+    t0 = time.time()
+    proc = await asyncio.create_subprocess_exec(
+        *argv, cwd=str(workdir),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        env={**os.environ, "NO_COLOR": "1", "TERM": "dumb"},
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(stdin_text.encode("utf-8")), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise RuntimeError(f"timed out after {timeout}s")
 
-        before = len(await self._responses())
-
-        if images:
-            ok = False
-            order = ["file_input", "paste", "drop"] if self.spec.get("upload_method") != "paste" \
-                else ["paste", "file_input", "drop"]
-            for method in order:
-                if method == "file_input":
-                    ok = await self._upload_file_input(images)
-                elif method == "paste":
-                    ok = await self._upload_paste(input_sel, images)
-                else:
-                    ok = await self._upload_drop(input_sel, images)
-                if ok:
-                    log.info("%s: %d images attached via %s", self.name, len(images), method)
-                    break
-            if not ok:
-                log.warning("%s: could not attach images, sending text only", self.name)
-            await asyncio.sleep(self.cfg["upload_wait_seconds"])
-
-        await self._type_prompt(input_sel, prompt)
-        await self._send(input_sel)
-        log.info("%s: prompt sent, waiting for answer...", self.name)
-
-        # wait for a complete answer: new response element, no stop button, text stable
-        deadline = time.time() + self.cfg["answer_timeout_seconds"]
-        last_text, stable_since = "", time.time()
-        while time.time() < deadline:
-            await asyncio.sleep(2)
-            resp = await self._responses()
-            if len(resp) <= before:
-                continue
-            text = resp[-1].strip()
-            if text != last_text:
-                last_text, stable_since = text, time.time()
-                continue
-            generating = await self._any_visible("stop")
-            if text and not generating and time.time() - stable_since >= self.cfg["answer_stable_seconds"]:
-                return text
-        if last_text:
-            log.warning("%s: answer timeout, using partial text", self.name)
-            return last_text
-        raise RuntimeError(f"{self.name}: no answer within timeout")
+    text = ""
+    if out_file and out_file.exists():
+        text = out_file.read_text(encoding="utf-8", errors="ignore")
+        out_file.unlink(missing_ok=True)
+    if not text.strip():
+        text = out.decode("utf-8", errors="ignore")
+    text = ANSI_RE.sub("", text).strip()
+    log.info("%s: answered in %.0fs (exit %s)", name, time.time() - t0, proc.returncode)
+    if proc.returncode != 0 and "DECISION" not in text.upper():
+        msg = ANSI_RE.sub("", err.decode("utf-8", errors="ignore")).strip()[-600:]
+        raise RuntimeError(f"exit code {proc.returncode}: {msg or text[-600:]}")
+    return text
 
 
 # --------------------------------------------------------------------------------------------
 class Bridge:
     def __init__(self, cfg: dict):
         self.cfg = cfg
-        self.sites: dict[str, ChatSite] = {}
-        self.ctx: BrowserContext | None = None
-        self._pw = None
+        self.providers = {n: s for n, s in cfg["providers"].items() if s.get("enabled", True)}
 
-    async def start(self):
-        self._pw = await async_playwright().start()
-        if self.cfg.get("cdp_url"):
-            browser = await self._pw.chromium.connect_over_cdp(self.cfg["cdp_url"])
-            self.ctx = browser.contexts[0] if browser.contexts else await browser.new_context()
-        else:
-            kwargs = dict(
-                user_data_dir=self.cfg["browser_profile_dir"],
-                headless=False,
-                no_viewport=True,
-                args=["--start-maximized", "--disable-blink-features=AutomationControlled",
-                      "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
-                      "--disable-backgrounding-occluded-windows"],
-                ignore_default_args=["--enable-automation"],
-            )
-            if self.cfg.get("browser_channel"):
-                kwargs["channel"] = self.cfg["browser_channel"]
-            self.ctx = await self._pw.chromium.launch_persistent_context(**kwargs)
-
-        for name, spec in self.cfg["providers"].items():
-            if not spec.get("enabled", True):
-                continue
-            page = await self.ctx.new_page()
-            self.sites[name] = ChatSite(name, spec, page, self.cfg)
-        # close the blank start tab if any
-        for p in self.ctx.pages:
-            if p.url in ("about:blank", "chrome://newtab/") and p not in [s.page for s in self.sites.values()]:
-                await p.close()
-
-    async def stop(self):
-        try:
-            if self.ctx:
-                await self.ctx.close()
-        finally:
-            if self._pw:
-                await self._pw.stop()
-
-    async def login(self):
-        for s in self.sites.values():
-            await s.page.goto(s.spec["url"])
-        print("\nLog in to ChatGPT, Claude and Gemini in the opened Chrome tabs.")
-        print("When all three show an empty chat box, come back here and press Enter.")
-        await asyncio.get_event_loop().run_in_executor(None, input)
-
-    async def ask_all(self, prompt: str, images: list[Path]) -> dict[str, tuple[str, str]]:
-        """Returns {name: (raw_answer, error)} - asks all AIs in parallel."""
-        async def one(name, site):
+    async def ask_all(self, workdir: Path, prompt: str, images: list[Path]) -> dict[str, tuple[str, str]]:
+        async def one(name, spec):
             try:
-                return name, (await site.ask(prompt, images), "")
+                return name, (await run_cli(name, spec, workdir, prompt, images,
+                                            self.cfg["answer_timeout_seconds"]), "")
             except Exception as e:
                 log.error("%s failed: %s", name, e)
                 return name, ("", str(e))
-        results = await asyncio.gather(*(one(n, s) for n, s in self.sites.items()))
-        return dict(results)
+        return dict(await asyncio.gather(*(one(n, s) for n, s in self.providers.items())))
 
-    # ---- request processing -------------------------------------------------------------
     async def process(self, req: Path):
         meta = {}
         for line in (req / "request.txt").read_text(encoding="utf-8-sig", errors="ignore").splitlines():
@@ -385,11 +234,11 @@ class Bridge:
                 k, v = line.split("=", 1)
                 meta[k.strip()] = v.strip()
         prompt = (req / "prompt.txt").read_text(encoding="utf-8-sig", errors="ignore")
-        images = [req / n for n in meta.get("images", "").split(",") if n and (req / n).exists()]
+        images = [(req / n).resolve() for n in meta.get("images", "").split(",") if n and (req / n).exists()]
         log.info("=== Request %s  (%d charts) ===", req.name, len(images))
 
         (req / "processing.flag").write_text("1")
-        answers = await self.ask_all(prompt, images)
+        answers = await self.ask_all(req.resolve(), prompt, images)
 
         lines = []
         for name, (text, err) in answers.items():
@@ -400,10 +249,10 @@ class Bridge:
 
         tmp = req / "response.tmp"
         tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.replace(tmp, req / "response.txt")  # atomic: EA never reads a half-written file
+        os.replace(tmp, req / "response.txt")  # atomic: the EA never reads a half-written file
 
-    def pending(self) -> list[Path]:
-        root = Path(self.cfg["bridge_dir"])
+    @staticmethod
+    def pending(root: Path) -> list[Path]:
         if not root.exists():
             return []
         out = []
@@ -416,20 +265,22 @@ class Bridge:
         return sorted(out, key=lambda p: p.stat().st_mtime)
 
     async def run(self):
-        root = Path(self.cfg["bridge_dir"])
-        log.info("Watching %s", root)
-        if not root.exists():
-            log.warning("Bridge folder does not exist yet - it is created when the EA sends its first request.")
+        root = None
         while True:
             try:
-                reqs = self.pending()
+                if root is None:
+                    root = find_bridge_dir(self.cfg)
+                    if root is None:
+                        log.warning("MT5 data folder not found yet - set bridge_dir in config.json")
+                        await asyncio.sleep(30)
+                        continue
+                    log.info("Watching %s  (AIs: %s)", root, ", ".join(self.providers))
+                reqs = self.pending(root)
                 if reqs:
-                    # only the newest request matters; mark older ones as skipped
-                    for old in reqs[:-1]:
+                    for old in reqs[:-1]:  # only the newest request matters
                         (old / "skipped.flag").write_text("superseded")
                     req = reqs[-1]
-                    age = time.time() - req.stat().st_mtime
-                    if age > self.cfg["max_request_age_seconds"]:
+                    if time.time() - req.stat().st_mtime > self.cfg["max_request_age_seconds"]:
                         (req / "skipped.flag").write_text("too old")
                     else:
                         await self.process(req)
@@ -439,10 +290,24 @@ class Bridge:
 
 
 # --------------------------------------------------------------------------------------------
+def check(cfg: dict) -> bool:
+    ok = True
+    print("CLIs:")
+    for name, spec in cfg["providers"].items():
+        path = shutil.which(spec["bin"])
+        state = "disabled" if not spec.get("enabled", True) else (path or "NOT FOUND")
+        print(f"  {name:8s} {spec['bin']:8s} -> {state}")
+        ok &= bool(path) or not spec.get("enabled", True)
+    root = find_bridge_dir(cfg)
+    print(f"MT5 bridge folder: {root or 'NOT FOUND (set bridge_dir in config.json)'}")
+    print("Login status: run  codex login status  |  claude auth status  |  gemini (interactive)")
+    return ok and root is not None
+
+
 async def main():
-    ap = argparse.ArgumentParser(description="MT5 <-> ChatGPT/Claude/Gemini browser bridge")
-    ap.add_argument("--login", action="store_true", help="open the 3 sites so you can log in")
-    ap.add_argument("--test", action="store_true", help="send a test prompt and print the votes")
+    ap = argparse.ArgumentParser(description="MT5 <-> Codex / Claude Code / Gemini CLI bridge")
+    ap.add_argument("--check", action="store_true", help="check CLIs and MT5 folder")
+    ap.add_argument("--test", action="store_true", help="ask all AIs a test question and print the votes")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -453,25 +318,19 @@ async def main():
                   logging.FileHandler(HERE / "ai_bridge.log", encoding="utf-8")],
     )
     cfg = load_config()
-    if not CONFIG_PATH.exists():
-        CONFIG_PATH.write_text(json.dumps({k: v for k, v in DEFAULT_CONFIG.items() if k != "providers"},
-                                          indent=2), encoding="utf-8")
-        log.info("Created %s - edit bridge_dir to point at your MT5 MQL5\\Files\\AIBridge folder.", CONFIG_PATH)
+
+    if args.check:
+        sys.exit(0 if check(cfg) else 1)
 
     bridge = Bridge(cfg)
-    await bridge.start()
-    try:
-        if args.login:
-            await bridge.login()
-        elif args.test:
-            prompt = ("This is a connectivity test from a trading bot. Reply with one short sentence, then end with:\n"
-                      "DECISION: HOLD\nCONFIDENCE: 50\nSTOP_LOSS: 0\nTAKE_PROFIT: 0")
-            for name, (text, err) in (await bridge.ask_all(prompt, [])).items():
+    if args.test:
+        prompt = ("Connectivity test. Reply with one short sentence, then end with exactly:\n"
+                  "DECISION: HOLD\nCONFIDENCE: 50\nSTOP_LOSS: 0\nTAKE_PROFIT: 0")
+        with tempfile.TemporaryDirectory() as d:
+            for name, (text, err) in (await bridge.ask_all(Path(d), prompt, [])).items():
                 print(f"{name:8s}: {parse_answer(text) if text else ('ERROR', err)}")
-        else:
-            await bridge.run()
-    finally:
-        await bridge.stop()
+        return
+    await bridge.run()
 
 
 if __name__ == "__main__":

@@ -1,13 +1,13 @@
 //+------------------------------------------------------------------+
 //|                                              AI_TriVote_EA.mq5   |
 //|  Sends M15 / H1 / H4 / D1 chart screenshots + positions + trade   |
-//|  history + economic news to ChatGPT, Claude and Gemini (through   |
-//|  the ai_bridge.py browser bridge - no API keys) and trades on a   |
+//|  history + economic news to ChatGPT, Claude and Gemini (via their |
+//|  official CLIs through ai_bridge.py - no API keys) and trades on a |
 //|  2-of-3 majority vote.                                            |
 //+------------------------------------------------------------------+
 #property copyright "AI TriVote EA"
 #property version   "1.00"
-#property description "Majority-vote EA: ChatGPT + Claude + Gemini via browser bridge (no API)."
+#property description "Majority-vote EA: ChatGPT + Claude + Gemini via their CLIs (no API keys)."
 
 #include <Trade\Trade.mqh>
 
@@ -73,7 +73,7 @@ int OnInit()
   {
    if(MQLInfoInteger(MQL_TESTER))
      {
-      Print("AI_TriVote_EA works on live/demo charts only (needs chart screenshots, calendar and the browser bridge).");
+      Print("AI_TriVote_EA works on live/demo charts only (needs chart screenshots, calendar and the CLI bridge).");
       return(INIT_FAILED);
      }
 

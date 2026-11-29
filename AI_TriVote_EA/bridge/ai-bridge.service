@@ -1,0 +1,19 @@
+# systemd *user* service - starts the bridge automatically on boot.
+#   mkdir -p ~/.config/systemd/user && cp ai-bridge.service ~/.config/systemd/user/
+#   edit WorkingDirectory below if the bridge folder is not ~/AI_TriVote_EA/bridge
+#   systemctl --user daemon-reload && systemctl --user enable --now ai-bridge
+#   sudo loginctl enable-linger $USER        # keep it running when you are logged out
+#   journalctl --user -u ai-bridge -f        # watch the log
+[Unit]
+Description=AI TriVote bridge (MT5 <-> Codex / Claude / Gemini CLIs)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/AI_TriVote_EA/bridge
+ExecStart=/usr/bin/python3 ai_bridge.py
+Restart=always
+RestartSec=10
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target

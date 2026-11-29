@@ -1,42 +1,105 @@
-# AI TriVote EA — ChatGPT + Claude + Gemini majority-vote trading (no API)
+# AI TriVote EA — ChatGPT + Claude + Gemini majority-vote trading (no API keys)
 
 On every new 15-minute bar the EA:
 1. Takes screenshots of the **M15, H1, H4 and D1** charts
 2. Collects **open positions, pending orders, recent closed trades** and **economic-calendar news** (MT5 calendar)
-3. Hands everything to a small Python bridge, which pastes it into **ChatGPT, Claude and Gemini** in a Chrome window on your VPS where you're logged in (a new chat each time)
-4. Reads each AI's answer (`DECISION: BUY / SELL / HOLD`, confidence, SL, TP)
+3. Hands everything to `ai_bridge.py`, which asks **ChatGPT, Claude and Gemini** at the same time, each in a fresh conversation, through their **official command-line tools**:
+   - **Codex CLI** for ChatGPT
+   - **Claude Code** for Claude
+   - **Gemini CLI** for Gemini
+
+   Each tool is logged in with your normal account, the same subscription you use in the chat apps. No API keys.
+4. Reads each answer (`DECISION: BUY / SELL / HOLD`, confidence, SL, TP)
 5. **2 × BUY → buy, 2 × SELL → sell**, otherwise does nothing
 
 ```
-MT5 EA ──writes──▶ MQL5\Files\AIBridge\<request>\  (4 PNG + prompt.txt + ready.flag)
+MT5 EA ──writes──▶ MQL5/Files/AIBridge/<request>/   (4 PNG + prompt.txt + ready.flag)
                                 │
-                       ai_bridge.py (Chrome: chatgpt.com, claude.ai, gemini.google.com)
+                         ai_bridge.py  ──▶  codex exec   (ChatGPT)
+                                       ──▶  claude -p    (Claude)
+                                       ──▶  gemini -p    (Gemini)
                                 │
-MT5 EA ◀──reads─── response.txt   chatgpt=BUY|72|1.0845|1.0920 ...
+MT5 EA ◀──reads─── response.txt     chatgpt=BUY|72|1.0845|1.0920 ...
 ```
 
-## Why a browser and not the desktop apps?
-Controlling the desktop apps means clicking at screen coordinates, which breaks whenever a window moves or the VPS resolution changes. The bridge controls the **same websites in Chrome**, which uses the same accounts and subscriptions and is far more reliable. You log in once and the Chrome profile keeps you logged in.
+---
 
-## Setup on the Windows VPS
+## Ubuntu VPS setup (recommended)
 
-### 1. MT5 EA
-1. In MT5: **File → Open Data Folder**, then copy `MQL5/Experts/AI_TriVote_EA.mq5` into `MQL5\Experts\`
-2. Open it in MetaEditor and press **Compile** (F7)
-3. **Tools → Options → Expert Advisors**: tick *Allow algorithmic trading*
-4. Drag the EA onto a chart of the pair you want (e.g. EURUSD). It opens 4 helper charts (M15/H1/H4/D1) for the screenshots. Don't close them.
-5. Note the data-folder path: you need `…\MQL5\Files\AIBridge` for step 2
+MT5 is a Windows program, but MetaQuotes officially supports running it on Linux with **Wine**. It needs a screen, so the VPS gets a light desktop (XFCE) that you open with **Remote Desktop**. The AI CLIs and the bridge run natively on Linux.
 
-### 2. Python bridge
-1. Install **Python 3.10+** (tick "Add to PATH") and **Google Chrome**
-2. Copy the `bridge` folder to the VPS (e.g. `C:\AI_Bridge`)
-3. Run `install.bat`
-4. Edit `config.json` and set `bridge_dir` to your `…\MQL5\Files\AIBridge` path (use `\\` in the path)
-5. Run `login.bat`. Chrome opens three tabs; log in to ChatGPT, Claude and Gemini, then press Enter
-6. Optional check: `python ai_bridge.py --test` should print a HOLD vote from all three
-7. Run `start_bridge.bat` and leave it running (it restarts itself if it crashes)
+**VPS size:** at least 2 vCPU and 4 GB RAM (MT5 under Wine plus 3 CLIs running at once). Ubuntu 22.04 or 24.04.
 
-> Don't use the bridge's Chrome window for anything else while it's running, and don't minimise it.
+### 1. Create a normal user (if you only have root)
+```bash
+adduser trader
+usermod -aG sudo trader
+su - trader
+```
+
+### 2. Copy this folder to the VPS and run the setup
+```bash
+git clone <this repo> ~/T && cp -r ~/T/AI_TriVote_EA ~/AI_TriVote_EA
+cd ~/AI_TriVote_EA/bridge
+bash setup_ubuntu.sh
+```
+This installs the XFCE desktop and xrdp, Node.js 22, the three CLIs, and downloads the official MT5 installer.
+
+### 3. Install MT5 (inside Remote Desktop)
+- From Windows, open **Remote Desktop Connection** and connect to your VPS IP. Log in as `trader`.
+- Open a terminal on the desktop and run `~/mt5linux.sh`. It installs Wine and MT5. Follow the installer, then log in to your broker in MT5.
+
+### 4. Log in to the three AIs (once, can be done over SSH)
+```bash
+codex login --device-auth     # shows a link + code: open it on your phone/PC, sign in with ChatGPT
+claude                        # type /login, open the link, paste the code back, then /exit
+gemini                        # choose "Sign in with Google", finish in the browser, then /quit
+```
+If Gemini can't open a browser on the VPS, start it with `NO_BROWSER=true gemini` and it will show a link instead.
+
+Check them:
+```bash
+codex login status
+claude auth status
+```
+
+### 5. Install the EA
+MT5 lives inside the Wine folder `~/.mt5/drive_c/`. Copy the EA into the `MQL5/Experts` folder:
+```bash
+find ~/.mt5/drive_c -type d -path "*MQL5/Experts" 2>/dev/null     # find the folder
+cp ~/AI_TriVote_EA/MQL5/Experts/AI_TriVote_EA.mq5 "<that folder>/"
+```
+In MT5: open **MetaEditor** (F4), open `AI_TriVote_EA.mq5`, press **Compile** (F7). Then:
+- **Tools → Options → Expert Advisors**: tick *Allow algorithmic trading*
+- Drag the EA onto a chart, e.g. EURUSD. It opens 4 helper charts (M15/H1/H4/D1) for the screenshots. Leave them open.
+
+### 6. Start the bridge
+```bash
+cd ~/AI_TriVote_EA/bridge
+python3 ai_bridge.py --check      # all 3 CLIs found + MT5 folder found?
+python3 ai_bridge.py --test       # each AI should answer HOLD
+./start_bridge.sh                 # leave running (restarts itself if it stops)
+```
+The bridge finds the MT5 folder by itself (`~/.mt5/...`). If you have several terminals, set `bridge_dir` in `config.json` to the full `.../MQL5/Files/AIBridge` path.
+
+**Auto-start on boot (optional):** use the included systemd service:
+```bash
+mkdir -p ~/.config/systemd/user && cp ai-bridge.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now ai-bridge
+sudo loginctl enable-linger $USER
+journalctl --user -u ai-bridge -f          # live log
+```
+MT5 must also be running. Add it to XFCE's *Session and Startup → Application Autostart*, or just keep the Remote Desktop session open: closing the RDP window keeps the session running, logging out doesn't.
+
+---
+
+## Windows VPS setup (also works)
+1. Install **Python 3.9+** and **Node.js 20+**
+2. Run `bridge\install_windows.bat`, then log in: `codex login`, `claude` (then `/login`), `gemini`
+3. Copy the EA into MT5 (`File → Open Data Folder → MQL5\Experts`), compile, attach to a chart
+4. `python ai_bridge.py --check`, then `start_bridge.bat`
+
+---
 
 ## EA inputs (main ones)
 | Input | Default | Meaning |
@@ -53,17 +116,22 @@ Controlling the desktop apps means clicking at screen coordinates, which breaks 
 | `InpNewsFilter` / `InpNewsBlockMinutes` | true / 30 | No new entries ±30 min around high-impact news |
 | `InpChartTemplate` | "" | Template applied to the screenshot charts (e.g. one with EMAs/RSI) |
 
-Each request folder in `MQL5\Files\AIBridge\` keeps the screenshots, the prompt, each AI's full answer (`answer_*.txt`) and the final `decision.txt`, so you can see why every trade was taken.
+Each request folder in `MQL5/Files/AIBridge/` keeps the screenshots, the prompt, each AI's full answer (`answer_*.txt`) and the final `decision.txt`, so you can see why every trade was taken.
 
-## If one AI stops working
-These sites change their page layout from time to time. If one AI always returns `ERROR`, check `ai_bridge.log` and update its CSS selectors in `config.json`, for example:
-```json
-"providers": { "gemini": { "send": ["button[aria-label='Send message']"] } }
-```
-To turn one off, set `"enabled": false`. With only 2 AIs enabled, both must agree.
+## Bridge settings (`config.json`)
+| Key | Meaning |
+|---|---|
+| `bridge_dir` | `""` = auto-detect, or the full path to `.../MQL5/Files/AIBridge` |
+| `answer_timeout_seconds` | Max time per AI (default 300) |
+| `providers.<ai>.enabled` | `false` turns that AI off (then the other two must both agree) |
+| `providers.<ai>.model` | Model to use. Claude defaults to `opus` (latest Opus). Codex and Gemini use their CLI's default model. Run `gemini --list-models` to see Gemini's. |
+| `providers.<ai>.bin` | Full path to the CLI if it isn't on `PATH` |
+| `providers.<ai>.extra_args` | Extra command-line options, e.g. Codex `["-c","model_reasoning_effort=\"high\""]` |
+
+Each CLI is limited to reading the chart images: Codex uses a read-only sandbox, Claude may only use its Read tool, and Gemini runs headless, where anything that needs approval (commands, file edits) is blocked.
 
 ## Important warnings
-- **Terms of service:** OpenAI, Anthropic and Google don't allow automated use of their consumer chat apps. Accounts used like this can be rate-limited, shown captchas, or suspended. The official APIs are the supported route.
-- **Usage limits:** 96 requests a day per AI (every 15 minutes) with 4 images each can hit the message caps on some plans. Use H1 as the trigger to reduce this.
-- **Trading risk:** AI chat models are not reliable trading signals. Run it on a **demo account in dry-run mode** first. Nothing here is financial advice.
+- **Usage limits:** asking every 15 minutes is 96 requests a day per AI, each with 4 images. Codex and Claude Code use the **same limits as your ChatGPT / Claude plan**, and Gemini CLI has its own daily quota. If you hit limits, set `InpTriggerTF` to H1 (24 requests a day).
+- **Keep the CLIs updated** (`sudo npm update -g @openai/codex @anthropic-ai/claude-code @google/gemini-cli`). If one AI always shows `ERROR`, run `python3 ai_bridge.py --test` and read `ai_bridge.log`. Usually it needs a new login or an update.
+- **Trading risk:** AI models are not reliable trading signals. Run it on a **demo account in dry-run mode** first. Nothing here is financial advice.
 - The EA needs a live or demo chart; it doesn't run in the Strategy Tester.

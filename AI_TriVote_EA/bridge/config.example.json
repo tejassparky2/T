@@ -1,16 +1,11 @@
 {
-  "bridge_dir": "C:\\Users\\Administrator\\AppData\\Roaming\\MetaQuotes\\Terminal\\YOUR_TERMINAL_ID\\MQL5\\Files\\AIBridge",
-  "browser_profile_dir": "C:\\AI_Bridge\\chrome_profile",
-  "browser_channel": "chrome",
-  "cdp_url": "",
+  "bridge_dir": "",
   "poll_seconds": 2,
-  "upload_wait_seconds": 6,
   "answer_timeout_seconds": 300,
-  "answer_stable_seconds": 6,
   "max_request_age_seconds": 900,
   "providers": {
-    "chatgpt": { "enabled": true },
-    "claude":  { "enabled": true },
-    "gemini":  { "enabled": true }
+    "chatgpt": { "enabled": true, "bin": "codex",  "model": "",     "extra_args": ["-c", "model_reasoning_effort=\"high\""] },
+    "claude":  { "enabled": true, "bin": "claude", "model": "opus", "extra_args": [] },
+    "gemini":  { "enabled": true, "bin": "gemini", "model": "",     "extra_args": [] }
   }
 }
