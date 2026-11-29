@@ -24,7 +24,9 @@ def feats(**kw):
     f = {"d1_trend": 0, "trend_strength": 0.0, "vol_pct": 0.5, "slope_h1": 0.0, "ret20": 0.0, "z20": 0.0,
          "range_pos": 0.5, "hour": 10, "_close": 1.1000, "_open": 1.0995, "_prev_low": 1.0990, "_prev_high": 1.1005,
          "_prev_close": 1.0995, "_ema20": 1.0995, "_ema20_prev": 1.0994, "_hh": 1.1010, "_ll": 1.0980,
-         "_atr_h1": 0.0010, "_step": 0.005}
+         "_atr_h1": 0.0010, "_step": 0.005, "rsi14": 50.0, "_ema50": 1.0996, "_ema50_prev": 1.0996,
+         "_macd_h": 0.0, "_macd_h_prev": 0.0, "_d1_close": 1.1000, "_d1_hh": 1.1100, "_d1_ll": 1.0900,
+         "_pd_high": 1.1050, "_pd_low": 1.0950, "_inside": False, "_ib_high": 1.1005, "_ib_low": 1.0990}
     f.update(kw)
     return f
 
@@ -50,6 +52,60 @@ class TestStrategiesAndRegime(unittest.TestCase):
         self.assertEqual(A.round_step(1.0850, 5), 0.005)
         self.assertEqual(A.round_step(152.30, 3), 0.5)
         self.assertEqual(A.round_step(2650.0, 2, "XAUUSD"), 50.0)
+
+
+class TestStackedLibrary(unittest.TestCase):
+    def test_new_strategies_fire(self):
+        sig = A.strategy_signals
+        self.assertEqual(sig(feats(d1_trend=1, _ema20_prev=1.0990, _ema50_prev=1.0991, _ema20=1.0999,
+                                   _ema50=1.0996)).get("ema_cross"), "BUY")
+        self.assertEqual(sig(feats(d1_trend=-1, _macd_h_prev=0.0001, _macd_h=-0.0001)).get("macd_trend"), "SELL")
+        self.assertEqual(sig(feats(tsmom=0.8, _d1_new=True)).get("tsmom_d1"), "BUY")
+        self.assertEqual(sig(feats(_d1_close=1.1150, _d1_new=True)).get("donchian_d1"), "BUY")
+        self.assertNotIn("tsmom_d1", sig(feats(tsmom=0.8)))                # daily signals: once per new D1 bar
+        self.assertNotIn("donchian_d1", sig(feats(_d1_close=1.1150)))
+        self.assertEqual(sig(feats(_squeeze=True, _bb_up=1.0998, _bb_dn=1.0960)).get("squeeze_break"), "BUY")
+        self.assertEqual(sig(feats(d1_trend=1, _inside=True, _ib_high=1.0998)).get("inside_bar"), "BUY")
+        self.assertEqual(sig(feats(rsi14=80)).get("rsi_reversion"), "SELL")
+        self.assertNotIn("rsi_reversion", sig(feats(rsi14=80, d1_trend=1)))
+        self.assertEqual(sig(feats(range_pos=0.05)).get("range_fade"), "BUY")            # close > open
+        self.assertEqual(sig(feats(d1_trend=1, _prev_close=1.1048, _close=1.1052)).get("prev_day_break"), "BUY")
+        self.assertEqual(len(A.STRATEGIES), 14)
+        self.assertTrue(all(A.FAMILY[s] in A.FAMILIES for s in A.ARMS_DOC))
+
+    def test_stacked_arms(self):
+        c = A.all_candidates({"a": "BUY", "b": "BUY", "c": "BUY"}, "BUY")
+        self.assertEqual((c["stack2"], c["stack3"], c["stack_ai"], c["ai_vote"]), ("BUY",) * 4)
+        c = A.all_candidates({"a": "BUY", "b": "BUY", "c": "SELL"}, "BUY")            # disagreement: no stack
+        self.assertNotIn("stack2", c)
+        c = A.all_candidates({"a": "SELL", "b": "SELL"}, "BUY")                        # AIs disagree
+        self.assertEqual(c["stack2"], "SELL")
+        self.assertNotIn("stack_ai", c)
+        self.assertNotIn("stack3", c)
+        self.assertEqual(A.agreement({"a": "BUY", "b": "BUY", "c": "SELL"}, "BUY"), (2, 1))
+
+    def test_family_pooling_helps_a_rare_arm(self):
+        fam = [0.5] * 300                                  # the trend family has a clear edge
+        alone, _ = A.arm_posterior([], [], 0.10, 0.5)
+        pooled, _ = A.arm_posterior([], [], 0.10, 0.5, fam)
+        self.assertEqual(alone, 0.0)
+        self.assertGreater(pooled, 0.08)                   # a brand-new trend arm starts with a positive prior
+
+    def test_meta_learns_that_stacking_matters(self):
+        rng = random.Random(5)
+        samples = []
+        for _ in range(800):
+            n = rng.randint(0, 4)
+            strat = {f"s{i}": "BUY" for i in range(n)}
+            x = A.candidate_vector(feats(), "stack2", "BUY", {}, strat)
+            samples.append((x, 0.6 * (n / 5.0) - 0.1 + rng.gauss(0, 1.0)))   # more agreement = better
+        w = A.fit_ridge(samples, 20.0)
+        idx = A.FEATURE_NAMES.index("strats_for")
+        self.assertGreater(w[idx], 0.2)
+        many = A.meta_choice(w, feats(), {"stack3": "BUY"}, {}, 0.05, {f"s{i}": "BUY" for i in range(4)})
+        none = A.meta_choice(w, feats(), {"x": "BUY"}, {}, 0.05, {})
+        self.assertEqual(many["side"], "BUY")
+        self.assertIsNone(none["side"])
 
 
 class TestBandit(unittest.TestCase):

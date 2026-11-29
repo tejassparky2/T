@@ -8,7 +8,7 @@ remaining report/notes items (v4), then a champion/challenger system and an own-
 - **Branch:** `ccr-afb9090d-3wj6x6` (based on `main` at `561c289`, the merge of your PR #1). Not merged, no PR opened.
   To pick it up: `git fetch origin ccr-afb9090d-3wj6x6 && git checkout ccr-afb9090d-3wj6x6`
 - **Commits:** v3 = "Implement report P0 + P1 ...", v4 = "Implement remaining report and research-note improvements ...".
-- **Tests:** `cd bridge && python3 -m unittest discover -s tests` passes 75/75. The bridge was also run end to end with
+- **Tests:** `cd bridge && python3 -m unittest discover -s tests` passes 79/79. The bridge was also run end to end with
   fake `codex`/`claude`/`gemini` scripts that mimic each CLI's output format.
 - **EA NOT COMPILED.** There's no MetaEditor in the container. Braces and parentheses balance, and every new function
   is defined and used, but the user must compile with F7 and run it on demo. Do this first if anything breaks.
@@ -175,6 +175,21 @@ HKUDS/AI-Trader is now a social / copy-trading platform for agents (ai4trade.ai)
   - bandit sizing beyond the explore/full split
   - more strategies / per-symbol arms
   - offline walk-forward pre-training of strategies on years of history (the P3 lab)
+
+## v9: stacked strategy library (owner: "why only 5 strategies, why not multiple stacked")
+- `adaptive.py`:
+  - 14 strategies in 4 families (trend / breakout / reversion / levels)
+  - 3 stacked arms (stack2 / stack3 / stack_ai) via `all_candidates()`, plus the AI vote: 18 arms
+  - `FAMILY` map; bandit hierarchy family → arm → arm-in-regime (`posterior`, `arm_posterior(vals_family)`)
+  - meta-model features add RSI, tsmom, strategies-for / against (stacking) and family one-hots (instead of 18 arm one-hots,
+    so the ridge stays stable)
+  - D1 strategies (tsmom_d1, donchian_d1) fire only on the first H1 bar after a D1 close (`_d1_new`). Without this they
+    fired on every H1 bar and inflated stack counts (found in a frequency check)
+- learning.py:
+  - arms, families and meta samples come from `A.all_candidates`; `stats()["families"]`; arms_table shows families
+  - meta_choice skips when the fitted weights have an older feature length (auto-refit)
+- Frequency check on a realistic clock: single strategies fire on 1-13% of H1 bars, stack2 ~9%, stack3 ~3%.
+- Tests: 79 pass.
 
 ## Judgement calls (check that you agree)
 1. Drought mode stays **off**; if enabled it's a 0.25× slice tracked as `_drought`.

@@ -773,22 +773,22 @@ class Brain:
         for ep in build_episodes(per_combo):
             combos.setdefault(ep["key"][0], []).append(ep["value"])
 
-        # ---- adaptive layer: every strategy arm (and the bandit / meta picks) graded per request and regime
-        arm_items, armreg_items, src_items = [], [], []
+        # ---- adaptive layer: every arm (strategies, stacked arms, AI vote) and the bandit / meta picks,
+        #      graded per request, per regime and per family
+        import adaptive as A
+        arm_items, armreg_items, fam_items, src_items = [], [], [], []
         for r in requests.values():
             if not r.get("out") or "strat" not in r:
                 continue
             st0 = int(r.get("time", 0))
             en = st0 + int(r.get("hb", c["horizon_bars"])) * int(r.get("bs", 900))
-            arms_now = dict(r["strat"])
-            if r.get("vote"):
-                arms_now["ai_vote"] = r["vote"]
-            for arm, side in arms_now.items():
+            for arm, side in A.all_candidates(r["strat"], r.get("vote")).items():
                 sc = self._side_score(r, side)
                 if sc is not None:
                     ck = cluster_key(r.get("symbol", ""), side)
                     arm_items.append(((arm, ck), st0, en, sc))
                     armreg_items.append(((arm, r.get("regime", ""), ck), st0, en, sc))
+                    fam_items.append(((A.FAMILY.get(arm, "?"), ck), st0, en, sc))
             for src in ("bandit", "meta"):
                 side = (r.get(src) or {}).get("side")
                 sc = self._side_score(r, side) if side else None
@@ -800,12 +800,15 @@ class Brain:
         arms_reg: dict[tuple, list] = {}
         for ep in build_episodes(armreg_items):
             arms_reg.setdefault(ep["key"][:2], []).append(ep["value"])
+        families: dict[str, list] = {}
+        for ep in build_episodes(fam_items):
+            families.setdefault(ep["key"][0], []).append(ep["value"])
         src_streams: dict[str, list] = {}
         for ep in build_episodes(src_items):
             src_streams.setdefault(ep["key"][0], []).append(ep["value"])
 
         self._cache = {
-            "arms": arms, "arms_reg": arms_reg, "src_streams": src_streams,
+            "arms": arms, "arms_reg": arms_reg, "families": families, "src_streams": src_streams,
             "ai": ai, "strategies": strategies, "combos": combos, "symbols": symbols, "by_model": by_model,
             "pending": {k: v for k, v in preds.items() if "graded" not in v and v["decision"] != "ERROR"},
             "pending_bias": {k: v for k, v in biases.items() if "graded" not in v},
@@ -1469,13 +1472,10 @@ class Brain:
         for r in self.stats()["requests"].values():
             if not r.get("out") or "strat" not in r or not r.get("feats"):
                 continue
-            arms_now = dict(r["strat"])
-            if r.get("vote"):
-                arms_now["ai_vote"] = r["vote"]
-            for arm, side in arms_now.items():
+            for arm, side in A.all_candidates(r["strat"], r.get("vote")).items():
                 y = self._side_score(r, side)
                 if y is not None:
-                    out.append((A.candidate_vector(r["feats"], arm, side, r.get("ai") or {}), y))
+                    out.append((A.candidate_vector(r["feats"], arm, side, r.get("ai") or {}, r["strat"]), y))
         return out
 
     def meta_weights(self) -> list[float] | None:
@@ -1508,13 +1508,11 @@ class Brain:
         edges = [x["probs"]["up"] - x["probs"]["down"] for x in valid.values() if x.get("probs")]
         ai = {"edge": round(mean(edges), 4), "buy": sum(x["decision"] == "BUY" for x in valid.values()),
               "sell": sum(x["decision"] == "SELL" for x in valid.values())}
-        cands = dict(strat)
-        if vote:
-            cands["ai_vote"] = vote
+        cands = A.all_candidates(strat, vote)
         st = self.stats()
         bandit = A.bandit_choice(str(req.get("id", "")), cands, regime, st["arms_reg"], st["arms"],
-                                 self.cfg["prior_sd"], self.cfg["sd_floor"])
-        meta = A.meta_choice(self.meta_weights(), f, cands, ai, self.cfg["meta_margin"])
+                                 self.cfg["prior_sd"], self.cfg["sd_floor"], st["families"])
+        meta = A.meta_choice(self.meta_weights(), f, cands, ai, self.cfg["meta_margin"], strat)
         view = {"regime": regime, "feats": {k: v for k, v in f.items() if not k.startswith("_")}, "strat": strat,
                 "vote": vote, "ai": ai, "bandit": bandit, "meta": meta}
         if record:
@@ -1542,6 +1540,9 @@ class Brain:
             regs = {reg: round(mean(v), 3) for (a, reg), v in st["arms_reg"].items() if a == arm}
             out[arm] = {"episodes": s_["n"], "net_r": round(s_["mean"], 3), "p_edge": round(s_["p_pos"], 3),
                         "by_regime": regs}
+        for fam, vals in sorted(st["families"].items()):
+            s_ = self._summ(vals)
+            out[f"family:{fam}"] = {"episodes": s_["n"], "net_r": round(s_["mean"], 3), "p_edge": round(s_["p_pos"], 3)}
         for src in ("bandit", "meta"):
             s_ = self._summ(st["src_streams"].get(src, []))
             out[f"_{src}"] = {"episodes": s_["n"], "net_r": round(s_["mean"], 3), "p_edge": round(s_["p_pos"], 3)}
@@ -1707,8 +1708,8 @@ class Brain:
         out.append("SPLITS (per call, overlapping - indicative only)")
         for name, rows in self.splits().items():
             out.append(f"  {name:10s} " + "; ".join(f"{k}: {v}" for k, v in sorted(rows.items())))
-        out.append("ADAPTIVE LAYER (each strategy arm, the RL bandit and the ML meta-model, graded per request; "
-                   "net R per episode by regime)")
+        out.append("ADAPTIVE LAYER (14 strategies, 3 stacked arms, the AI vote, their families, the RL bandit and the "
+                   "ML meta-model, graded per request; net R per episode, by regime)")
         for arm, v in self.arms_table().items():
             out.append(f"  {arm:16s} {v['episodes']:4d} ep  net {v['net_r']:+.3f}R  P(edge>0) {v['p_edge']:.2f}"
                        + (f"  regimes {v['by_regime']}" if v.get("by_regime") else ""))
