@@ -82,7 +82,7 @@ DEFAULT_CONFIG: dict = {
     "max_request_age_seconds": 900,
     "web_access": {"trades": True, "research": True, "allowed_domains": DEFAULT_ALLOWED_DOMAINS,
                    "gemini_allow_fetch": False},
-    "prompt": {"include_own_lessons": True},
+    "prompt": {"include_own_lessons": True, "feedback_ab": True},   # feedback_ab: own record on half the requests
     "learning": {},                                   # overrides for learning.DEFAULT_LEARNING
     "research": {"enabled": True, "time_utc": "06:30", "weekdays_only": True, "timeout_seconds": 1500,
                  "include_account_data": False},      # account data is NEVER sent while research has web on
@@ -424,8 +424,10 @@ class Bridge:
         log.info("=== %s  %s  (%d charts) ===", req.name, sym, len(images))
         (req / "processing.flag").write_text("1")
 
-        prompts = {ai: self.brain.learning_context(ai, sym, self.lessons(ai)) + base + self.brain.output_extra(meta)
-                   for ai in self.providers}
+        fb = bool(self.cfg["prompt"].get("feedback_ab")) and self.brain.feedback_on(meta["id"])
+        meta["feedback"] = "on" if fb else "off"
+        prompts = {ai: self.brain.learning_context(ai, sym, self.lessons(ai), feedback=fb) + base +
+                   self.brain.output_extra(meta) for ai in self.providers}
         for ai, ptxt in prompts.items():                 # evidence log: exactly what each AI was sent
             (req / f"prompt_{ai}.txt").write_text(ptxt, encoding="utf-8")
         raw = await self.ask_all(req.resolve(), prompts, images, self.cfg["web_access"]["trades"],
@@ -522,6 +524,9 @@ class Bridge:
             if current:
                 self.brain._append("watchlist", symbols=current, date="init", added=[], removed=[])
         self.record_fills()
+        for ev in self.brain.events:                        # champion / challenger changes
+            log.warning("CHAMPION/CHALLENGER: %s", ev)
+        self.brain.events.clear()
         for a in self.brain.alerts():                       # humans only; at most once an hour each
             if time.time() - self.last_alerts.get(a, 0) > 3600:
                 self.last_alerts[a] = time.time()
@@ -604,6 +609,12 @@ STRATEGY LIBRARY (system-wide results in independent episodes):
 YOUR PREVIOUS LESSONS:
 {self.lessons(ai)[:800] or "(none)"}
 
+SYSTEM SETTINGS - CHAMPION AND CHALLENGERS (like branches: a challenger replaces the champion only after it beats it
+day by day on real forward results, with a margin that grows with every challenger ever tried):
+{b.champion_text()}
+Settings a challenger may change (anything else is ignored):
+{b.menu_text()}
+
 RULES FOR CHANGES: a symbol is added/removed only if at least {self.cfg['watchlist']['votes_needed']} of the 3 AIs vote for it,
 forex & metals only, from the available list, max {maxs} symbols. A new strategy starts on PROBATION and needs
 a long, statistically clear record to become active. Each BIAS line needs P_UP = your probability (0-100) that
@@ -619,6 +630,8 @@ STRATEGY_NEW: short_name | precise entry, stop and exit rules   (or NONE - max 1
 STRATEGY_RETIRE: name   (or NONE)
 LESSONS:
 - up to 5 short, concrete lessons for your own calls today
+CHALLENGER: key=value, key=value | one-line reason   (or NONE - propose at most one settings change to test;
+             lists use semicolons, e.g. block_server_hours=[0;1;23])
 SOURCES: the URLs you used, comma separated
 """
 
@@ -761,6 +774,11 @@ async def main():
     ap.add_argument("--scores", action="store_true", help="print records, baselines and strategy library")
     ap.add_argument("--verify", action="store_true", help="verify the points ledger hash chain")
     ap.add_argument("--research-now", action="store_true", help="run today's daily research now and exit")
+    ap.add_argument("--champion", action="store_true", help="show champion settings, challengers and history")
+    ap.add_argument("--challenge", metavar="JSON", help='add a challenger, e.g. \'{"min_votes": 3}\'')
+    ap.add_argument("--promote", metavar="ID", help="promote a challenger to champion now")
+    ap.add_argument("--retire", metavar="ID", help="retire a challenger")
+    ap.add_argument("--revert", action="store_true", help="undo the last champion change")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -784,8 +802,34 @@ async def main():
     if args.verify:
         print(f"Ledger OK: {len(bridge.brain.ledger.entries)} entries, head {bridge.brain.ledger.last_hash[:16]}")
         return
+    b = bridge.brain
+    if args.challenge:
+        cid = b.add_challenger(json.loads(args.challenge), by="human", reason="added by hand")
+        print(f"Added challenger {cid}" if cid else "Not added (invalid, same as champion/another challenger, or "
+              f"{b.cfg['max_challengers']} already running). Menu:\n" + b.menu_text())
+        return
+    if args.promote:
+        if args.promote not in b.active_challengers():
+            sys.exit(f"{args.promote} is not an active challenger")
+        print(b.promote_challenger(args.promote))
+        return
+    if args.retire:
+        print("Retired" if b.retire_challenger(args.retire) else "Not an active challenger")
+        return
+    if args.revert:
+        print("Champion reverted to:", b.revert_champion())
+        return
+    if args.champion:
+        print("CHAMPION / CHALLENGERS\n" + b.champion_text())
+        print("\nHISTORY")
+        for h in b.stats()["champion_hist"]:
+            print(f"  {dt.datetime.fromtimestamp(h['ts'], dt.timezone.utc):%Y-%m-%d %H:%M} from {h['from']}: {h['params']}")
+        for cid, ch in b.stats()["challengers"].items():
+            if ch["status"] not in ("active", "ready"):
+                print(f"  {cid} {ch['status']}: {ch['params']} ({ch.get('note', '')})")
+        print("\nMENU\n" + b.menu_text())
+        return
     if args.scores:
-        b = bridge.brain
         print("AI RECORDS (episodes = overlapping calls merged; net R after spread, commission and hurdle)\n"
               + b.scoreboard_text())
         print("\nENSEMBLE vs NULL BASELINES (same grading)\n" + b.baselines_text())
@@ -796,6 +840,7 @@ async def main():
         for k, v in sorted(b.model_table().items()):
             print(f"  {k:40s} {v['episodes']:4d} ep  net {v['net_r']:+.3f}R  t {v['t']:+.2f}")
         print("\nSTRATEGIES\n" + b.strategies_text())
+        print("\nCHAMPION / CHALLENGERS\n" + b.champion_text())
         print("\n" + b.analytics_text())
         print("\nWATCHLIST:", b.stats()["watchlist"])
         dd = b.cfg["drought_decisions"]

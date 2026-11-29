@@ -10,7 +10,7 @@
     "research": true,
     "gemini_allow_fetch": false
   },
-  "prompt": { "include_own_lessons": true },
+  "prompt": { "include_own_lessons": true, "feedback_ab": true },
   "research":  { "enabled": true, "time_utc": "06:30", "weekdays_only": true, "timeout_seconds": 1500,
                  "include_account_data": false },
   "watchlist": { "max_symbols": 4, "votes_needed": 2 },
@@ -24,7 +24,9 @@
     "weighting": "equal",
     "max_risk_mult": 1.0,
     "drought_decisions": 0,
-    "shadow_h1": true
+    "shadow_h1": true,
+    "auto_promote": true,
+    "max_challengers": 3
   },
   "providers": {
     "chatgpt": { "enabled": true, "bin": "codex",  "model": "",     "extra_args": ["-c", "model_reasoning_effort=\"high\""], "daily_budget": 0 },

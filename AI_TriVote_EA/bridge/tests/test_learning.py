@@ -559,5 +559,151 @@ class TestV4(BrainCase):
             self.assertIn(part, txt)
 
 
+from learning import default_policy, parse_challenger, policy_side, validate_policy  # noqa: E402
+
+DAY = 86400
+
+
+def d1_trend(path: Path, rising: bool):
+    d1 = [Bar(T0 - (30 - i) * DAY, *(4 * [1.0 + (i if rising else 30 - i) * 0.01])) for i in range(30)]
+    write_bars(path, d1)
+
+
+class TestChampionChallenger(BrainCase):
+    def daily(self, n, answers, move):
+        bars = []
+        for i in range(n):
+            t = T0 + i * DAY
+            r = req(f"d{i}", t=t)
+            self.brain.record_calls(r, answers, self.market)
+            self.brain.decide(r, answers)
+            bars += rows(t, move)
+        write_bars(self.market / "EURUSD_M15.csv", bars)
+        return self.brain.grade_pending(self.market)
+
+    def test_menu_is_bounded(self):
+        self.assertEqual(validate_policy({"min_votes": "3", "sl_atr": 9, "hack": 1, "trend_filter": "with_d1",
+                                          "block_server_hours": "[0;23]", "allow_lone": "yes"}),
+                         {"min_votes": 3, "trend_filter": "with_d1", "block_server_hours": [0, 23], "allow_lone": True})
+        self.assertEqual(validate_policy({"min_votes": 1, "min_prob_edge": -1}), {})
+        self.assertEqual(parse_challenger("x\nCHALLENGER: min_votes=3, block_server_hours=[0;1] | fewer, better trades"),
+                         ({"min_votes": 3, "block_server_hours": [0, 1]}, "fewer, better trades"))
+        self.assertIsNone(parse_challenger("CHALLENGER: NONE"))
+        self.assertIsNone(parse_challenger("CHALLENGER: risk_percent=5"))          # not on the menu
+
+    def test_policy_rules(self):
+        base = default_policy()
+        rec = {"votes": {"a": "BUY", "b": "BUY", "c": "HOLD"}, "probs": {}, "strats": {}, "trend": "SELL",
+               "spread": 0.0001, "atr": 0.001, "time": T0}
+        self.assertEqual(policy_side(base, rec, set())[0], "BUY")
+        self.assertIsNone(policy_side({**base, "min_votes": 3}, rec, set())[0])
+        self.assertIsNone(policy_side({**base, "trend_filter": "with_d1"}, rec, set())[0])
+        self.assertIsNone(policy_side({**base, "block_server_hours": [(T0 // 3600) % 24]}, rec, set())[0])
+        self.assertIsNone(policy_side({**base, "max_spread_atr": 0.05}, rec, set())[0])
+        self.assertIsNone(policy_side({**base, "min_prob_edge": 0.1}, rec, set())[0])       # no probs = no edge
+        lone = dict(rec, votes={"a": "SELL", "b": "HOLD", "c": "HOLD"})
+        self.assertIsNone(policy_side(base, lone, set())[0])
+        self.assertEqual(policy_side({**base, "allow_lone": True}, lone, set())[0], "SELL")
+        rec_s = dict(rec, strats={"a": ["liquidity_sweep"], "b": []})
+        self.assertIsNone(policy_side({**base, "skip_unproven_only": True}, rec_s, {"liquidity_sweep"})[0])
+
+    def test_winner_is_promoted_forward_only(self):
+        d1_trend(self.market / "EURUSD_D1.csv", rising=False)            # D1 trend says SELL
+        cid = self.brain.add_challenger({"trend_filter": "with_d1"}, by="claude", reason="respect the trend")
+        self.assertEqual(cid, "c1")
+        # every day the AIs buy against the trend and the market falls: the challenger (skip) beats the champion
+        self.daily(25, {"chatgpt": ans("BUY"), "claude": ans("BUY"), "gemini": ans("SELL")}, "down")
+        self.assertEqual(self.brain.champion_params()["trend_filter"], "with_d1")
+        self.assertTrue(any("PROMOTED" in e for e in self.brain.events))
+        # the new champion is live: a counter-trend majority is no longer traded
+        live = {"chatgpt": ans("BUY"), "claude": ans("BUY"), "gemini": ans("SELL")}
+        self.brain.record_calls(req("live"), live, self.market)          # the bridge always records first
+        d = self.brain.decide(req("live"), live)
+        self.assertEqual(d["decision"], "NONE")
+        self.assertIn("D1 trend", d["reason"])
+        self.assertEqual(self.brain.revert_champion()["trend_filter"], "off")
+        self.assertEqual(self.brain.champion_params()["trend_filter"], "off")
+
+    def test_loser_is_retired(self):
+        cid = self.brain.add_challenger({"min_votes": 3})
+        self.daily(25, {"chatgpt": ans("BUY"), "claude": ans("BUY"), "gemini": ans("HOLD")}, "up")
+        ch = self.brain.stats()["challengers"][cid]
+        self.assertEqual(ch["status"], "retired")
+        self.assertIn("worse", ch["note"])
+        self.assertEqual(self.brain.champion_params()["min_votes"], 2)
+
+    def test_not_enough_days_no_verdict(self):
+        cid = self.brain.add_challenger({"min_votes": 3})
+        self.daily(10, {"chatgpt": ans("BUY"), "claude": ans("BUY"), "gemini": ans("HOLD")}, "up")
+        self.assertEqual(self.brain.stats()["challengers"][cid]["status"], "active")
+        ev = self.brain.evaluate_challenger(cid)
+        self.assertEqual(ev["days"], 10)
+        self.assertLess(ev["diff_per_day"], 0)
+
+    def test_manual_mode_waits(self):
+        brain = Brain(self.dir / "s2", AIS, {"auto_promote": False})
+        self.brain = brain
+        d1_trend(self.market / "EURUSD_D1.csv", rising=False)
+        cid = brain.add_challenger({"trend_filter": "with_d1"})
+        self.daily(25, {"chatgpt": ans("BUY"), "claude": ans("BUY"), "gemini": ans("SELL")}, "down")
+        self.assertEqual(brain.stats()["challengers"][cid]["status"], "ready")
+        self.assertEqual(brain.champion_params()["trend_filter"], "off")
+        brain.promote_challenger(cid)
+        self.assertEqual(brain.champion_params()["trend_filter"], "with_d1")
+
+    def test_geometry_challenger_graded_and_live(self):
+        cid = self.brain.add_challenger({"sl_atr": 2.0, "tp_atr": 4.0})
+        self.daily(3, {"chatgpt": ans("BUY"), "claude": ans("BUY"), "gemini": ans("HOLD")}, "up")
+        rec = next(iter(self.brain.stats()["requests"].values()))
+        self.assertIn("2/4", rec["out"])
+        self.assertEqual(self.brain.evaluate_challenger(cid)["days"], 3)
+        self.brain.promote_challenger(cid)
+        d = self.brain.decide(req("g"), {a: ans("BUY", sl=1.0999) for a in AIS})
+        self.assertAlmostEqual(1.1001 - d["sl"], 0.0020, places=5)          # fixed 2 ATR stop, AI level ignored
+
+    def test_slots_and_duplicates(self):
+        self.assertIsNone(self.brain.add_challenger({"min_votes": 2}))      # same as champion
+        self.assertIsNotNone(self.brain.add_challenger({"min_votes": 3}))
+        self.assertIsNone(self.brain.add_challenger({"min_votes": 3}))      # duplicate
+        self.assertIsNotNone(self.brain.add_challenger({"allow_lone": True}))
+        self.assertIsNotNone(self.brain.add_challenger({"trend_filter": "with_d1"}))
+        self.assertIsNone(self.brain.add_challenger({"max_spread_atr": 0.1}))   # 3 running already
+        self.assertTrue(self.brain.retire_challenger("c1"))
+        self.assertIsNotNone(self.brain.add_challenger({"max_spread_atr": 0.1}))
+        self.assertAlmostEqual(self.brain.evaluate_challenger("c4")["t_needed"], 2.24, places=2)   # bar rises: 4 tried
+
+    def test_research_proposes_challenger(self):
+        text = """WATCHLIST_ADD: NONE
+CHALLENGER: min_prob_edge=0.15 | only trade when we are clearly directional
+LESSONS:
+- one"""
+        r = parse_research(text)
+        self.assertEqual(r["challenger"][0], {"min_prob_edge": 0.15})
+        self.assertEqual(r["lessons"], ["one"])
+        log = self.brain.apply_research("2026-12-01", {"gemini": r}, [], ["EURUSD"], 4, 2)
+        self.assertEqual(len(log["challengers"]), 1)
+        self.assertEqual(self.brain.stats()["challengers"]["c1"]["by"], "gemini")
+        self.assertIn("c1", self.brain.champion_text())
+
+
+class TestFeedbackAB(BrainCase):
+    def test_half_get_their_own_record_only(self):
+        on = [Brain.feedback_on(f"r{i}") for i in range(400)]
+        self.assertTrue(150 < sum(on) < 250)
+        self.assertEqual(Brain.feedback_on("r1"), Brain.feedback_on("r1"))
+        self.run_rounds(3, lambda i: {"chatgpt": ans("BUY"), "claude": ans("SELL"), "gemini": ans("HOLD")})
+        ctx = self.brain.learning_context("claude", "EURUSD", feedback=True)
+        self.assertIn("YOUR OWN TRACK RECORD", ctx)
+        for rival in ("chatgpt", "gemini", "SCOREBOARD"):
+            self.assertNotIn(rival, ctx)
+        self.assertNotIn("TRACK RECORD", self.brain.learning_context("claude", "EURUSD", feedback=False))
+
+    def test_feedback_split(self):
+        self.brain.record_calls(dict(req("r1"), feedback="on"), {"chatgpt": ans("BUY")})
+        write_bars(self.market / "EURUSD_M15.csv", rows(T0, "up"))
+        self.brain.grade_pending(self.market)
+        self.assertIn("feedback:on", self.brain.splits()["chatgpt"])
+
+
 if __name__ == "__main__":
     unittest.main()

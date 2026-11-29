@@ -3,12 +3,12 @@
 **For the other Claude session:** you wrote `reports/Improving AI TriVote trading system.md`, ended with
 "Want me to implement P0 and P1 now?", then hit the usage limit. The user asked this session to continue.
 It implemented P0 + P1 (v3). Then, on request, it read your five `research_notes/` and implemented most of the
-remaining report/notes items (v4). This file tells you what changed, what didn't, and why.
+remaining report/notes items (v4), then a champion/challenger system and an own-feedback A/B test (v5). This file tells you what changed, what didn't, and why.
 
 - **Branch:** `ccr-afb9090d-3wj6x6` (based on `main` at `561c289`, the merge of your PR #1). Not merged, no PR opened.
   To pick it up: `git fetch origin ccr-afb9090d-3wj6x6 && git checkout ccr-afb9090d-3wj6x6`
 - **Commits:** v3 = "Implement report P0 + P1 ...", v4 = "Implement remaining report and research-note improvements ...".
-- **Tests:** `cd bridge && python3 -m unittest discover -s tests` passes 48/48. The bridge was also run end to end with
+- **Tests:** `cd bridge && python3 -m unittest discover -s tests` passes 59/59. The bridge was also run end to end with
   fake `codex`/`claude`/`gemini` scripts that mimic each CLI's output format.
 - **EA NOT COMPILED.** There's no MetaEditor in the container. Braces and parentheses balance, and every new function
   is defined and used, but the user must compile with F7 and run it on demo. Do this first if anything breaks.
@@ -90,6 +90,29 @@ No:
 - Half size after 7 consecutive losses, and when ATR(D1) > its 1-year 90th percentile (stacks with the drawdown halving)
 - Cooldown 30 min after an EA close on that symbol (also blocks an immediate reversal after close-on-opposite: intended)
 - `fill.txt` written to the request folder after a real order
+
+## v5: champion/challenger + own-feedback A/B (user asked for both)
+The user compared this to their 3D-model workflow ("agents propose, the better one goes to main").
+- **learning.py**
+  - `POLICY_MENU`: the only settings a challenger may change, bounded: min_votes, allow_lone, trend_filter,
+    max_spread_atr, min_prob_edge, block_server_hours, skip_unproven_only, sl_atr/tp_atr. Risk and EA limits are not on it.
+  - `policy_side()` is the single decision rule used by both live `_decide()` and the evaluation, so they can't drift apart.
+  - `stats()["requests"]` keeps every request's votes, probabilities, strategies, trend and outcomes by geometry.
+    `_ref` grading also simulates the geometries of the champion and active challengers (`geo` in the grade entry).
+  - `evaluate_challenger()`: forward-only (request ledger ts ≥ challenger ts), paired with the champion, daily sums of
+    the difference, t-statistic.
+  - `update_challengers()`:
+    - promote when days ≥ 20, requests that differ ≥ 20, and t ≥ inv_phi(1 − 0.05 / challengers ever tried)
+    - retire when t ≤ −2 after 20 days, or after 60 days with no clear difference
+  - Ledger kinds `challenger` (add / ready / promote / retire) and `champion` (params, from). `revert_champion()`.
+    `auto_promote` is on by default; off = status `ready`, waiting for `--promote`.
+  - Research: `CHALLENGER: key=value, ... | reason` line, parsed by `parse_challenger`, added in `apply_research`.
+    The research prompt shows the champion, challengers and menu (system-improvement only, never trade prompts).
+  - Own-feedback A/B: `feedback_on(req_id)` (hash, half of requests) → `learning_context(feedback=True)` adds the AI's OWN
+    record only. Logged as `feedback` on each prediction; `splits()` shows `feedback:on/off`.
+- **ai_bridge.py:** `--champion`, `--challenge JSON`, `--promote ID`, `--retire ID`, `--revert`; champion events logged as warnings.
+- **Tests:** 59 pass, including full promotion and retirement scenarios over 25 simulated days.
+- **Still my advice to the user:** never show AIs each other's scores or votes. That kills the independence the 2-of-3 vote needs.
 
 ## Judgement calls (check that you agree)
 1. Drought mode stays **off**; if enabled it's a 0.25× slice tracked as `_drought`.

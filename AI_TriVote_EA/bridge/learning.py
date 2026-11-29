@@ -25,6 +25,10 @@ Scoring (from reports/Improving AI TriVote trading system.md and research_notes/
     the climatology baseline for the probability scores, and direction-bias checks.
   * Shadow streams: every directional call is also graded with H1 stops/horizon ("<ai>@H1"); real fills
     reported by the EA are graded as "_live" (slippage included).
+  * Champion / challenger: the live decision settings ("champion", i.e. main) can only be changed through a
+    bounded menu. Challengers (proposed by the AIs in daily research, or by hand) are evaluated FORWARD-ONLY on
+    the same requests as the champion - free, because every request logs every vote and the outcome of both
+    directions - and replace the champion only when they win day by day with a multiplicity-corrected margin.
 """
 
 from __future__ import annotations
@@ -120,6 +124,14 @@ DEFAULT_LEARNING = {
     "no_trade_alert": 200,
     # ---- baselines
     "baselines": True,
+    # ---- champion / challenger
+    "auto_promote": True,        # False = a winning challenger waits for --promote
+    "max_challengers": 3,        # running at once (every one ever tried raises the bar for the next)
+    "challenger_min_days": 20,   # trading days of forward data before any verdict
+    "challenger_max_days": 60,   # retired as "no clear difference" after this
+    "challenger_min_diff": 20,   # requests where challenger and champion disagree, at least
+    "challenger_alpha": 0.05,    # one-sided, divided by the number of challengers ever tried
+    "challenger_retire_t": -2.0, # retired early when clearly worse
 }
 
 STRAT_NAME_RE = re.compile(r"[^a-z0-9_]+")
@@ -201,6 +213,136 @@ def build_episodes(items: list[tuple]) -> list[dict]:
 def mean(xs) -> float:
     xs = list(xs)
     return sum(xs) / len(xs) if xs else 0.0
+
+
+def inv_phi(q: float) -> float:
+    lo, hi = -10.0, 10.0
+    for _ in range(80):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if phi(mid) < q else (lo, mid)
+    return (lo + hi) / 2
+
+
+# --------------------------------------------------------------------------------------------
+# Champion / challenger: the ONLY settings a challenger may change, with hard bounds
+# --------------------------------------------------------------------------------------------
+POLICY_MENU = {
+    "min_votes": ("int", 2, 3, "AIs that must agree (3 = unanimous)"),
+    "allow_lone": ("bool", None, None, "also trade 1 BUY/SELL vote when nobody votes the other way"),
+    "trend_filter": ("choice", ("off", "with_d1"), None, "with_d1 = only trade in the D1 trend direction"),
+    "max_spread_atr": ("float", 0.0, 0.5, "skip when spread / ATR is above this (0 = off)"),
+    "min_prob_edge": ("float", 0.0, 0.5, "agreeing AIs' average P(side) - P(other side) must reach this (0 = off)"),
+    "block_server_hours": ("hours", None, None, "broker-server hours (0-23) with no new trades"),
+    "skip_unproven_only": ("bool", None, None, "skip trades that cite only unproven strategies"),
+    "sl_atr": ("float", 1.0, 3.0, "fixed stop in ATR instead of the AIs' levels (0 = AI levels)"),
+    "tp_atr": ("float", 1.0, 6.0, "fixed target in ATR (0 = AI levels / EA default)"),
+}
+
+
+def default_policy(min_votes: int = 2) -> dict:
+    return {"min_votes": min_votes, "allow_lone": False, "trend_filter": "off", "max_spread_atr": 0.0,
+            "min_prob_edge": 0.0, "block_server_hours": [], "skip_unproven_only": False, "sl_atr": 0.0, "tp_atr": 0.0}
+
+
+def _coerce(key: str, v):
+    kind, lo, hi, _ = POLICY_MENU[key]
+    if kind == "bool":
+        if isinstance(v, bool):
+            return v
+        t = str(v).strip().lower()
+        if t in ("true", "on", "yes", "1"):
+            return True
+        if t in ("false", "off", "no", "0"):
+            return False
+        return None
+    if kind == "choice":
+        t = str(v).strip().lower()
+        return t if t in lo else None
+    if kind == "hours":
+        items = v if isinstance(v, (list, tuple)) else re.split(r"[;\s,]+", str(v).strip(" []"))
+        try:
+            hrs = sorted({int(float(x)) for x in items if str(x).strip() != ""})
+        except ValueError:
+            return None
+        return hrs if all(0 <= h <= 23 for h in hrs) and len(hrs) <= 12 else None
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    if key in ("sl_atr", "tp_atr") and x == 0:
+        return 0.0
+    if not (lo <= x <= hi):
+        return None
+    return int(x) if kind == "int" else round(x, 3)
+
+
+def validate_policy(raw: dict) -> dict:
+    """Keep only known keys with valid, in-bounds values (anything else is dropped)."""
+    out = {}
+    for k, v in (raw or {}).items():
+        k = str(k).strip().lower()
+        if k in POLICY_MENU:
+            c = _coerce(k, v)
+            if c is not None:
+                out[k] = c
+    return out
+
+
+def policy_side(p: dict, rec: dict, unproven: set) -> tuple[str | None, str]:
+    """The decision rule shared by live trading and challenger evaluation. Returns (side or None, why not)."""
+    votes = rec.get("votes") or {}
+    if len(votes) < 2:
+        return None, "fewer than 2 valid active AIs"
+    n = {s: sum(d == s for d in votes.values()) for s in ("BUY", "SELL")}
+    need = max(2, min(int(p.get("min_votes", 2)), len(votes)))
+    side = None
+    for s, o in (("BUY", "SELL"), ("SELL", "BUY")):
+        if n[s] >= need and n[s] > n[o]:
+            side = s
+    if not side and p.get("allow_lone"):
+        for s, o in (("BUY", "SELL"), ("SELL", "BUY")):
+            if n[s] == 1 and n[o] == 0:
+                side = s
+    if not side:
+        return None, f"no majority (BUY {n['BUY']} SELL {n['SELL']} of {len(votes)}, need {need})"
+    if p.get("trend_filter") == "with_d1" and rec.get("trend") and rec["trend"] != side:
+        return None, f"{side} against the D1 trend (champion trend filter)"
+    atr = float(rec.get("atr") or 0)
+    if p.get("max_spread_atr") and atr > 0 and float(rec.get("spread") or 0) / atr > p["max_spread_atr"]:
+        return None, "spread / ATR above the champion's limit"
+    if (int(rec.get("time") or 0) // 3600) % 24 in (p.get("block_server_hours") or []):
+        return None, "blocked server hour (champion setting)"
+    agree = [a for a, d in votes.items() if d == side]
+    if p.get("min_prob_edge"):
+        sign = 1 if side == "BUY" else -1
+        edges = [sign * (pr["up"] - pr["down"]) if (pr := (rec.get("probs") or {}).get(a)) else 0.0 for a in agree]
+        if mean(edges) < p["min_prob_edge"]:
+            return None, f"probability edge {mean(edges):.2f} below the champion's {p['min_prob_edge']}"
+    if p.get("skip_unproven_only"):
+        cited = {s for a in agree for s in (rec.get("strats") or {}).get(a, [])}
+        if cited and cited <= unproven:
+            return None, "only unproven strategies cited (champion setting)"
+    return side, ""
+
+
+def geo_key(p: dict, rec: dict) -> str:
+    sl = p.get("sl_atr") or float(rec.get("sl_atr") or 1.5)
+    tp = p.get("tp_atr") or float(rec.get("tp_atr") or 3.0)
+    return f"{float(sl):g}/{float(tp):g}"
+
+
+def parse_challenger(text: str):
+    """'CHALLENGER: key=value, key=value | reason' -> (overrides, reason) or None."""
+    m = re.findall(r"^[\s\*\-#]*CHALLENGER\s*[:\-]\s*\**\s*(.*)$", text or "", re.I | re.M)
+    if not m:
+        return None
+    raw = m[-1].strip().strip("*").strip()
+    if not raw or raw.upper().startswith("NONE"):
+        return None
+    params, _, reason = raw.partition("|")
+    pairs = dict(re.findall(r"([A-Za-z_]+)\s*=\s*(\[[^\]]*\]|[^,|]+)", params))
+    ov = validate_policy({k: v.strip() for k, v in pairs.items()})
+    return (ov, reason.strip()[:300]) if ov else None
 
 
 # --------------------------------------------------------------------------------------------
@@ -392,6 +534,7 @@ class Brain:
         self.ais = list(ai_names)
         self.ledger = Ledger(self.state_dir / "ledger.jsonl")
         self._cache = None
+        self.events: list[str] = []          # champion/challenger changes for the bridge to log
         if not any(e["t"] == "strategy" for e in self.ledger.entries):
             for name, desc in SEED_STRATEGIES.items():
                 self.ledger.append("strategy", name=name, action="add", desc=desc, by="seed",
@@ -459,6 +602,13 @@ class Brain:
         votes: dict[str, dict] = {}    # name -> {request id: decision}
         spreads: dict[tuple, list] = {}
         last_dec: dict[str, str] = {}
+        requests: dict[str, dict] = {}  # request id -> votes, probs, strategies, trend, outcomes by geometry
+        challengers: dict[str, dict] = {}
+        champion = None
+        champion_hist: list = []
+
+        def rq(rid):
+            return requests.setdefault(rid, {"votes": {}, "probs": {}, "strats": {}, "out": {}, "trend": None})
         watchlist = None
         last_research = ""
         decisions: list[str] = []
@@ -473,13 +623,34 @@ class Brain:
                              by=e.get("by", ""), since=e["ts"])
                 else:
                     s["status"] = e.get("status", s.get("status"))
+            elif t == "challenger":
+                if e["action"] == "add":
+                    challengers[e["id"]] = {"id": e["id"], "params": e["params"], "by": e.get("by", ""),
+                                            "reason": e.get("reason", ""), "ts": e["ts"], "status": "active"}
+                elif e["id"] in challengers:
+                    challengers[e["id"]].update(status=e.get("status", "retired"), note=e.get("reason", ""))
+            elif t == "champion":
+                champion = dict(e["params"])
+                champion_hist.append({"ts": e["ts"], "params": champion, "from": e.get("from", ""),
+                                      "reason": e.get("reason", "")})
             elif t == "prediction":
                 p = dict(e)
                 preds[e["id"]] = p
                 if p["decision"] == "BOTH":
                     hour = (int(p.get("server_time", 0)) // 3600) % 24
                     spreads.setdefault((p["symbol"], hour), []).append(float(p.get("spread", 0)))
+                    rq(p.get("req", "")).update(ts=e["ts"], time=int(p.get("server_time", 0)), symbol=p["symbol"],
+                                                spread=float(p.get("spread", 0)), atr=float(p.get("atr", 0) or 0),
+                                                sl_atr=float(p.get("sl_atr", 1.5)), tp_atr=float(p.get("tp_atr", 3.0)))
                     continue
+                if p["ai"] == "_trend":
+                    rq(p.get("req", ""))["trend"] = p["decision"]
+                elif p["ai"] in self.ais and p["decision"] != "ERROR":
+                    r_ = rq(p.get("req", ""))
+                    r_["votes"][p["ai"]] = p["decision"]
+                    if p.get("probs"):
+                        r_["probs"][p["ai"]] = p["probs"]
+                    r_["strats"][p["ai"]] = p.get("strategies", [])
                 a = ai.setdefault(p["ai"], _new_ai())
                 a["preds"] += 1
                 a["recent_err"].append(p["decision"] == "ERROR")
@@ -498,6 +669,11 @@ class Brain:
                     continue
                 p["graded"] = e
                 if p["decision"] == "BOTH":
+                    r_ = rq(p.get("req", ""))
+                    r_["out"][f"{float(p.get('sl_atr', 1.5)):g}/{float(p.get('tp_atr', 3.0)):g}"] = \
+                        (float(e["r_buy"]), float(e["r_sell"]))
+                    for k, v in (e.get("geo") or {}).items():
+                        r_["out"][k] = (float(v[0]), float(v[1]))
                     rb, rs = self.ref_scores(p, e)
                     refs[p.get("req", "")] = {"rb": rb, "rs": rs, "first": e.get("first"), "symbol": p["symbol"],
                                               "cycle": int(p.get("cycle") or 0), "server_time": int(p["server_time"]),
@@ -580,6 +756,7 @@ class Brain:
             "watchlist": watchlist, "last_research": last_research, "decisions": decisions,
             "ever_tried": len(ever_tried), "refs": refs, "votes": votes, "graded": graded,
             "spreads": spreads, "last_dec": last_dec, "ids": set(preds),
+            "requests": requests, "challengers": challengers, "champion": champion, "champion_hist": champion_hist,
         }
         return self._cache
 
@@ -769,8 +946,8 @@ class Brain:
         return out
 
     def splits(self) -> dict:
-        """Mean decision score per call (overlapping, not independent) split by D1 trend agreement and by
-        input variant (charts+numbers vs numbers only); info score by variant."""
+        """Mean decision score per call (overlapping, not independent) split by D1 trend agreement, by input
+        variant (charts+numbers vs numbers only) and by own-record feedback on/off; info score vs climatology."""
         st = self.stats()
         trend = st["votes"].get("_trend", {})
         clim = self.climatology()
@@ -782,6 +959,15 @@ class Brain:
                     continue
                 v = p.get("variant") or "?"
                 d = rows.setdefault("variant:" + v, {"n": 0, "score": [], "info": []})
+                fbk = "feedback:" + (p.get("feedback") or "?")
+                if p.get("feedback"):
+                    f_ = rows.setdefault(fbk, {"n": 0, "score": [], "info": []})
+                    f_["n"] += 1
+                    if p["decision"] in ("BUY", "SELL"):
+                        f_["score"].append(score)
+                    inf_ = brier_skill(p.get("probs"), g.get("first"))
+                    if inf_ is not None and p.get("req") in clim:
+                        f_["info"].append(inf_ - clim[p["req"]])
                 d["n"] += 1
                 info = brier_skill(p.get("probs"), g.get("first"))
                 if info is not None and p.get("req") in clim:
@@ -805,6 +991,11 @@ class Brain:
         return round(mean(diffs), 4) if diffs else None
 
     # ---------------------------------------------------------------- record calls
+    @staticmethod
+    def feedback_on(req_id: str) -> bool:
+        """Own-record feedback A/B: on for half of the requests, chosen by a hash (independent of the charts A/B)."""
+        return int(hashlib.sha256(f"{req_id}|feedback".encode()).hexdigest(), 16) % 2 == 0
+
     def _common(self, req: dict) -> dict:
         common = dict(req=req["id"], symbol=req["symbol"], market_key=req.get("market_key", file_key(req["symbol"])),
                       server_time=int(float(req.get("server_time", 0) or 0)),
@@ -815,6 +1006,8 @@ class Brain:
             common["t0"] = int(float(req["t0"]))
         if req.get("variant"):
             common["variant"] = req["variant"]
+        if req.get("feedback"):
+            common["feedback"] = req["feedback"]
         return common
 
     def record_calls(self, req: dict, answers: dict[str, dict], market_dir: Path | None = None):
@@ -948,8 +1141,21 @@ class Brain:
                 ft = first_touch_window(w["ref"], dist, *win)
                 if not rb or not rs or ft is None:
                     continue
+                geo = {}
+                atr_ = float(p["atr"] or 0)
+                for sl_m, tp_m in self.geometries_needed():
+                    key = f"{sl_m:g}/{tp_m:g}"
+                    if atr_ <= 0 or key == f"{float(p.get('sl_atr', 1.5)):g}/{float(p.get('tp_atr', 3.0)):g}":
+                        continue
+                    gb = simulate_window("BUY", be, be - sl_m * atr_, be + tp_m * atr_, w["bars"], p["spread"],
+                                         w["end"], w["bar_len"])
+                    gs = simulate_window("SELL", se, se + sl_m * atr_, se - tp_m * atr_, w["bars"], p["spread"],
+                                         w["end"], w["bar_len"])
+                    if gb and gs:
+                        geo[key] = [round(clamp(gb[1], -1.2, 6.0), 3), round(clamp(gs[1], -1.2, 6.0), 3)]
+                extra = {"geo": geo} if geo else {}
                 self._append("grade", id=pid, outcome="REF", r_buy=round(clamp(rb[1], -1.2, 6.0), 3),
-                             r_sell=round(clamp(rs[1], -1.2, 6.0), 3), first=ft)
+                             r_sell=round(clamp(rs[1], -1.2, 6.0), 3), first=ft, **extra)
                 graded += 1
                 continue
             first = None
@@ -972,6 +1178,7 @@ class Brain:
         graded += self._grade_biases(market_dir)
         if graded:
             self.update_strategy_status()
+            self.update_challengers()
         return graded
 
     def _grade_biases(self, market_dir: Path) -> int:
@@ -1081,33 +1288,43 @@ class Brain:
         active = [a for a in answers if a in board and not board[a]["benched"] and answers[a]["decision"] != "ERROR"]
         if len(active) < 2:
             return {**none, "reason": "fewer than 2 valid active AIs"}
-        need = c["min_votes"] if len(active) >= 3 else 2
-        side_n = {s: sum(answers[a]["decision"] == s for a in active) for s in ("BUY", "SELL")}
+        champ = self.champion_params()
+        rec = {"votes": {a: answers[a]["decision"] for a in active},
+               "probs": {a: answers[a]["probs"] for a in active if answers[a].get("probs")},
+               "strats": {a: answers[a].get("strategies", []) for a in active},
+               "trend": self.stats()["votes"].get("_trend", {}).get(req.get("id", "")),
+               "spread": float(req.get("ask", 0)) - float(req.get("bid", 0)), "atr": float(req.get("atr", 0) or 0),
+               "time": int(float(req.get("server_time", 0) or 0))}
         side_w = {s: sum(board[a]["weight"] for a in active if answers[a]["decision"] == s) for s in ("BUY", "SELL")}
-        side, mode = None, "normal"
-        for s, o in (("BUY", "SELL"), ("SELL", "BUY")):
-            if side_n[s] >= need and side_w[s] > side_w[o]:
-                side = s
+        side, why = policy_side(champ, rec, {n for n, s in table.items() if s["status"] == "unproven"})
+        if side and c["weighting"] != "equal" and side_w[side] <= side_w["SELL" if side == "BUY" else "BUY"]:
+            side, why = None, "weighted vote does not support the majority"
+        mode = "normal"
         dry = self.drought()
         if not side and c["drought_decisions"] and dry >= c["drought_decisions"]:
             dt_ = self._drought_trade(req, answers, board, active)
             if dt_:
                 side, mode = dt_[0], "drought"
         if not side:
-            return {**none, "reason": f"no majority (BUY {side_n['BUY']} SELL {side_n['SELL']} of {len(active)})"}
+            return {**none, "reason": why}
         bad_spread = self.spread_check(req)
         if bad_spread:
             return {**none, "reason": f"{side} majority vetoed: {bad_spread}"}
         agree = [a for a in active if answers[a]["decision"] == side]
         entry = float(req["ask"] if side == "BUY" else req["bid"])
-        wsum = sum(board[a]["weight"] for a in agree)
+        wsum = sum(board[a]["weight"] for a in agree) or 1.0
         sl = tp = 0.0
-        for a in agree:
-            s_, t_ = normalize_levels(side, entry, answers[a].get("sl", 0), answers[a].get("tp", 0),
-                                      float(req.get("atr", 0)), float(req.get("sl_atr", 1.5)),
-                                      float(req.get("tp_atr", 3.0)))
-            sl += s_ * board[a]["weight"] / wsum
-            tp += t_ * board[a]["weight"] / wsum
+        if champ.get("sl_atr") or champ.get("tp_atr"):        # champion uses fixed geometry
+            sl, tp = normalize_levels(side, entry, 0, 0, float(req.get("atr", 0)),
+                                      champ.get("sl_atr") or float(req.get("sl_atr", 1.5)),
+                                      champ.get("tp_atr") or float(req.get("tp_atr", 3.0)))
+        else:
+            for a in agree:
+                s_, t_ = normalize_levels(side, entry, answers[a].get("sl", 0), answers[a].get("tp", 0),
+                                          float(req.get("atr", 0)), float(req.get("sl_atr", 1.5)),
+                                          float(req.get("tp_atr", 3.0)))
+                sl += s_ * board[a]["weight"] / wsum
+                tp += t_ * board[a]["weight"] / wsum
         # size: fixed risk; adjustments only go DOWN
         notes = []
         cited = {s for a in agree for s in answers[a].get("strategies", []) if s in table}
@@ -1136,6 +1353,156 @@ class Brain:
             reason += " | size down: " + "; ".join(notes)
         return {"decision": side, "sl": round(sl, digits), "tp": round(tp, digits), "mult": round(mult, 2),
                 "reason": reason, "mode": mode}
+
+    # ---------------------------------------------------------------- champion / challenger
+    def champion_params(self) -> dict:
+        return {**default_policy(self.cfg["min_votes"]), **(self.stats()["champion"] or {})}
+
+    def challenger_full(self, cid: str) -> dict:
+        return {**self.champion_params(), **self.stats()["challengers"][cid]["params"]}
+
+    def active_challengers(self) -> list[str]:
+        return [k for k, v in self.stats()["challengers"].items() if v["status"] in ("active", "ready")]
+
+    def geometries_needed(self) -> set[tuple[float, float]]:
+        out = set()
+        for p in [self.champion_params()] + [self.challenger_full(c) for c in self.active_challengers()]:
+            if p.get("sl_atr") or p.get("tp_atr"):
+                out.add((float(p.get("sl_atr") or 1.5), float(p.get("tp_atr") or 3.0)))
+        return out
+
+    def policy_score(self, p: dict, rec: dict, unproven: set) -> float | None:
+        """Net decision score of policy p on one logged request (None = outcome for its geometry unknown)."""
+        side, _ = policy_side(p, rec, unproven)
+        if not side:
+            return 0.0
+        out = rec["out"].get(geo_key(p, rec))
+        if out is None:
+            return None
+        sl_m = float(p.get("sl_atr") or rec.get("sl_atr") or 1.5)
+        risk = sl_m * float(rec.get("atr") or 0)
+        cost = self.cost_price({"symbol": rec.get("symbol", ""), "atr": rec.get("atr", 0)}) / risk if risk > 0 else 0.0
+        return (out[0] if side == "BUY" else out[1]) - cost - self.cfg["tau_r"]
+
+    def evaluate_challenger(self, cid: str) -> dict:
+        """Forward-only, paired with the champion on the same requests; daily sums of the difference."""
+        st = self.stats()
+        ch = st["challengers"][cid]
+        full, champ = self.challenger_full(cid), self.champion_params()
+        unproven = {n for n, s in self.strategy_table().items() if s["status"] == "unproven"}
+        days: dict[int, float] = {}
+        tot_c = tot_p = 0.0
+        tr_c = tr_p = n_diff = 0
+        for rec in st["requests"].values():
+            if not rec["out"] or rec.get("ts", 0) < ch["ts"]:
+                continue
+            sc, sp = self.policy_score(full, rec, unproven), self.policy_score(champ, rec, unproven)
+            if sc is None or sp is None:
+                continue
+            day = int(rec.get("time", 0)) // 86400
+            days[day] = days.get(day, 0.0) + sc - sp
+            tot_c += sc
+            tot_p += sp
+            tr_c += sc != 0.0
+            tr_p += sp != 0.0
+            n_diff += abs(sc - sp) > 1e-12
+        vals = list(days.values())
+        k = len(vals)
+        m = mean(vals)
+        sd = math.sqrt(sum((v - m) ** 2 for v in vals) / (k - 1)) if k > 1 else 0.0
+        t = m / (sd / math.sqrt(k)) if k > 1 and sd > 0 else (0.0 if m == 0 else math.copysign(99.0, m))
+        n_tried = max(len(st["challengers"]), 1)
+        return {"id": cid, "days": k, "diff_per_day": round(m, 3), "t": round(t, 2), "requests_differ": n_diff,
+                "challenger_total": round(tot_c, 2), "champion_total": round(tot_p, 2),
+                "challenger_trades": tr_c, "champion_trades": tr_p,
+                "t_needed": round(inv_phi(1 - self.cfg["challenger_alpha"] / n_tried), 2)}
+
+    def update_challengers(self) -> list[str]:
+        """Promote a clear winner, retire clear losers / stale ones. Returns a log of what changed."""
+        c, log = self.cfg, []
+        for cid in self.active_challengers():
+            if self.challenger_full(cid) == self.champion_params():
+                self._append("challenger", id=cid, action="retire", status="retired", reason="same as the champion now")
+                log.append(f"{cid} retired: same as champion")
+                continue
+            ev = self.evaluate_challenger(cid)
+            if ev["days"] < c["challenger_min_days"]:
+                continue
+            if ev["t"] >= ev["t_needed"] and ev["diff_per_day"] > 0 and ev["requests_differ"] >= c["challenger_min_diff"]:
+                if c["auto_promote"]:
+                    log.append(self.promote_challenger(cid, ev))
+                elif self.stats()["challengers"][cid]["status"] == "active":
+                    self._append("challenger", id=cid, action="ready", status="ready",
+                                 reason=f"beats champion: t {ev['t']} >= {ev['t_needed']} over {ev['days']} days")
+                    log.append(f"{cid} ready for --promote")
+            elif ev["t"] <= c["challenger_retire_t"]:
+                self._append("challenger", id=cid, action="retire", status="retired",
+                             reason=f"worse than champion: t {ev['t']} over {ev['days']} days")
+                log.append(f"{cid} retired: worse")
+            elif ev["days"] >= c["challenger_max_days"]:
+                self._append("challenger", id=cid, action="retire", status="retired",
+                             reason=f"no clear difference after {ev['days']} days (t {ev['t']})")
+                log.append(f"{cid} retired: no clear difference")
+        self.events.extend(log)
+        return log
+
+    def add_challenger(self, params: dict, by: str = "human", reason: str = "") -> str | None:
+        ov = validate_policy(params)
+        if not ov:
+            return None
+        full = {**self.champion_params(), **ov}
+        if full == self.champion_params() or any(self.challenger_full(x) == full for x in self.active_challengers()):
+            return None
+        if len(self.active_challengers()) >= self.cfg["max_challengers"]:
+            return None
+        cid = f"c{len(self.stats()['challengers']) + 1}"
+        self._append("challenger", id=cid, action="add", params=ov, by=by, reason=reason[:300])
+        return cid
+
+    def promote_challenger(self, cid: str, ev: dict | None = None) -> str:
+        full = self.challenger_full(cid)
+        ev = ev or self.evaluate_challenger(cid)
+        self._append("challenger", id=cid, action="promote", status="promoted",
+                     reason=f"t {ev['t']} (needed {ev['t_needed']}) over {ev['days']} days, "
+                            f"{ev['diff_per_day']:+.3f}R/day vs champion")
+        self._append("champion", params=full, **{"from": cid}, reason=f"promoted {cid}")
+        return f"{cid} PROMOTED to champion: {self.stats()['challengers'][cid]['params']}"
+
+    def retire_challenger(self, cid: str, reason: str = "retired by hand") -> bool:
+        if self.stats()["challengers"].get(cid, {}).get("status") not in ("active", "ready"):
+            return False
+        self._append("challenger", id=cid, action="retire", status="retired", reason=reason)
+        return True
+
+    def revert_champion(self) -> dict:
+        """Undo the last promotion (back to the previous champion, or the defaults)."""
+        hist = self.stats()["champion_hist"]
+        prev = hist[-2]["params"] if len(hist) >= 2 else default_policy(self.cfg["min_votes"])
+        self._append("champion", params=prev, **{"from": "revert"}, reason="reverted by hand")
+        return prev
+
+    def champion_text(self, with_eval: bool = True) -> str:
+        champ = self.champion_params()
+        base = default_policy(self.cfg["min_votes"])
+        changed = {k: v for k, v in champ.items() if v != base.get(k)}
+        lines = [f"  CHAMPION (live settings): {changed or 'defaults'}"]
+        for cid, ch in self.stats()["challengers"].items():
+            if ch["status"] not in ("active", "ready"):
+                continue
+            line = f"  {cid} [{ch['status']}] {ch['params']} by {ch['by']}"
+            if with_eval:
+                ev = self.evaluate_challenger(cid)
+                line += (f" | {ev['days']} days, {ev['diff_per_day']:+.3f}R/day vs champion, t {ev['t']} "
+                         f"(needs {ev['t_needed']}), trades {ev['challenger_trades']} vs {ev['champion_trades']}")
+            lines.append(line)
+        return "\n".join(lines)
+
+    def menu_text(self) -> str:
+        out = []
+        for k, (kind, lo, hi, desc) in POLICY_MENU.items():
+            rng = f"{lo}-{hi}" if kind in ("int", "float") else ("|".join(lo) if kind == "choice" else kind)
+            out.append(f"  {k} ({rng}): {desc}")
+        return "\n".join(out)
 
     # ---------------------------------------------------------------- texts for humans (NOT for AI prompts)
     def scoreboard_text(self) -> str:
@@ -1214,9 +1581,13 @@ class Brain:
         return s
 
     # ---------------------------------------------------------------- prompt context (kept independent)
-    def learning_context(self, ai: str, symbol: str, lessons: str = "") -> str:
-        """No scoreboard, no rivals, no shared brief, no scoring formula, no drought pressure."""
+    def learning_context(self, ai: str, symbol: str, lessons: str = "", feedback: bool = False) -> str:
+        """No scoreboard, no rivals, no shared brief, no scoring formula, no drought pressure.
+        feedback=True (A/B test, half of the requests): the AI also sees a compact summary of ITS OWN record."""
         s = "=== CONTEXT ===\n"
+        if feedback:
+            s += ("YOUR OWN TRACK RECORD (computed by the system from real prices after costs; small samples are "
+                  "mostly luck, so do not over-react):\n" + self.own_record_text(ai) + "\n")
         s += ("STRATEGY LIBRARY (cite 1-3 names on the STRATEGIES line when you BUY/SELL; UNPROVEN ones have no "
               "evidence of an edge yet):\n")
         s += self.strategies_text(with_stats=False) + "\n"
@@ -1287,7 +1658,7 @@ class Brain:
                         votes.setdefault(real, set()).add(a)
             return votes
 
-        log = {"added": [], "removed": [], "strategies": []}
+        log = {"added": [], "removed": [], "strategies": [], "challengers": []}
         wl = list(current)
         for sym, who in sorted(tally("remove").items(), key=lambda kv: -len(kv[1])):
             if sym in wl and len(who) >= votes_needed and len(wl) > 1:
@@ -1333,6 +1704,12 @@ class Brain:
             live += 1
             prob += 1
             log["strategies"].append(f"{'revived' if cur else 'new'} {name} (by {a}, probation)")
+        for a, r in voters.items():           # settings challengers: graded forward-only vs the champion
+            ch = r.get("challenger")
+            if ch:
+                cid = self.add_challenger(ch[0], by=a, reason=ch[1])
+                if cid:
+                    log["challengers"].append(f"{cid} {ch[0]} (by {a})")
         self._append("research", date=date, ais=sorted(results), changes=log)
         return log
 
@@ -1397,7 +1774,7 @@ def _symbols(value: str) -> list[str]:
 def parse_research(text: str) -> dict:
     """Parse the structured block at the end of a daily research answer."""
     out = {"ok": False, "summary": "", "bias": {}, "p_up": {}, "add": [], "remove": [], "new_strategy": None,
-           "retire": [], "lessons": []}
+           "retire": [], "lessons": [], "challenger": None}
     if not text or "WATCHLIST_ADD" not in text.upper():
         return out
     out["ok"] = True
@@ -1416,6 +1793,7 @@ def parse_research(text: str) -> dict:
     if ns and not ns.upper().startswith("NONE") and "|" in ns:
         name, desc = ns.split("|", 1)
         out["new_strategy"] = (name.strip(), desc.strip())
+    out["challenger"] = parse_challenger(text)
     rt = _field(text, "STRATEGY_RETIRE")
     if rt and not rt.upper().startswith("NONE"):
         out["retire"] = [strat_name(x) for x in re.split(r"[,;]", rt) if strat_name(x)]
@@ -1426,7 +1804,7 @@ def parse_research(text: str) -> dict:
                 if out["lessons"]:
                     break
                 continue
-            if re.match(r"\s*(sources?|references?)\s*:", ln, re.I):
+            if re.match(r"\s*(sources?|references?|challenger)\s*:", ln, re.I):
                 break
             out["lessons"].append(ln.strip(" -*\t•"))
             if len(out["lessons"]) == 5:

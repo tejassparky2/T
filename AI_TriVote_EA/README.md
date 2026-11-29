@@ -254,6 +254,38 @@ Until `_ensemble` beats `_random` and `_trend` after costs over several hundred 
 - **Splits:** results with vs against the D1 trend, and charts+numbers vs numbers only (the A/B test, `InpChartsMode=2`).
 - **By model:** results per model version.
 
+### Champion / challenger: the system improves itself, safely
+Like a code workflow where agents propose changes and the better one is merged into main:
+- **Champion** = the live decision settings (main).
+- **Challengers** = proposed changes. Each AI may propose one per day in its research (`CHALLENGER:` line), or you add one by hand.
+- **The menu is bounded.** A challenger can only change these settings, within hard limits:
+  - `min_votes` (2-3)
+  - `allow_lone`
+  - `trend_filter` (with D1 trend)
+  - `max_spread_atr`
+  - `min_prob_edge`
+  - `block_server_hours`
+  - `skip_unproven_only`
+  - fixed `sl_atr` / `tp_atr` instead of the AIs' levels
+
+  Risk size and the EA's limits are never on the menu.
+- **No extra AI calls.** Every request already logs every AI's vote and the outcome of **both** directions, so each challenger is graded on exactly the same requests as the champion. It's graded **forward only**, from the moment it was added, never on the past.
+- **Merging into main needs proof, not a good week.** The challenger must beat the champion over **≥ 20 trading days**, on **≥ 20 requests** where they decide differently, with a t-statistic on the daily difference above a bar that **rises with every challenger ever tried**: 1.64 for the first, 2.24 after 4, 2.58 after 10. Testing many ideas makes a lucky winner likely, and the rising bar corrects for that.
+- **Retirement:** clearly worse (t ≤ −2 after 20 days) or no clear difference after 60 days. At most 3 run at once.
+- **Merge:** automatic by default (`learning.auto_promote`). With `false`, a winner shows as `ready` and waits for you.
+
+```bash
+python3 ai_bridge.py --champion                          # live settings, challengers with their scores, history
+python3 ai_bridge.py --challenge '{"trend_filter": "with_d1"}'
+python3 ai_bridge.py --promote c2                        # merge now
+python3 ai_bridge.py --retire c2
+python3 ai_bridge.py --revert                            # undo the last champion change
+```
+The AIs see the champion, the challengers' results and the menu **only in the daily research** (system improvement), never in trade prompts (each vote stays independent).
+
+### Own-record feedback A/B test
+On half of the requests (chosen by a hash, independent of the charts test), each AI also sees a short summary of **its own** record: episodes, average net R, per symbol, with a reminder that small samples are mostly luck. It never sees rivals' results or votes. `--scores` → SPLITS shows `feedback:on` vs `feedback:off`. Nobody has tested this on LLM traders, so it's measured, not assumed. Switch it off with `prompt.feedback_ab: false`.
+
 ### Gates the bridge applies before answering the EA
 - **Abnormal spread:** no trade when the spread is more than 2× the median for that symbol and hour (after 20 samples). This catches rollover and news widening.
 - **Web-driven flip:** if *every* agreeing AI cites web pages and the symbol was flat at the last decision, size is halved. Shared fake news is the main way a 3-of-3 vote goes wrong.
@@ -379,6 +411,8 @@ The EA reuses its 4 helper charts for every symbol, switching symbols as it goes
 | `web_access.allowed_domains` | Allowlist of web sources (default list in `ai_bridge.py`); `[]` = no allowlist |
 | `web_access.gemini_allow_fetch` | Let Gemini open pages, not just search (false: it can't be domain-limited) |
 | `prompt.include_own_lessons` | Give each AI its own lessons from its daily review (true) |
+| `prompt.feedback_ab` | Own-record feedback on half of the requests, to measure whether it helps (true) |
+| `learning.auto_promote` / `max_challengers` / `challenger_min_days` / `challenger_max_days` | Champion/challenger: merge winners automatically (true), 3 at once, 20 days minimum, 60 maximum |
 | `research.time_utc` / `.weekdays_only` | When the daily research runs (06:30 UTC, Mon-Fri) |
 | `research.include_account_data` | Send balance and deal history to research. Ignored while research has web access. |
 | `watchlist.max_symbols` / `.votes_needed` | Watchlist size limit (4) and votes needed to change it (2) |
