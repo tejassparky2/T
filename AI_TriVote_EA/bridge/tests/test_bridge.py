@@ -117,5 +117,41 @@ class TestExport(unittest.TestCase):
             self.assertTrue({"chatgpt", "claude", "_ensemble", "_random"} <= ais)
 
 
+class TestAuditFixes(unittest.TestCase):
+    """Regressions for bugs found by the Gemini audit (gemini_works/DEEP_AUDIT_AND_BLUEPRINT.md)."""
+
+    def test_echoed_template_is_not_a_vote(self):
+        self.assertEqual(ai_bridge.parse_answer("format:\nDECISION: BUY or SELL or HOLD\nCONFIDENCE: 0-100")[0], "ERROR")
+        self.assertEqual(ai_bridge.parse_answer("DECISION: BUY/SELL/HOLD")[0], "ERROR")
+        self.assertEqual(ai_bridge.parse_answer("**DECISION:** SELL")[0], "SELL")
+
+    def test_gold_thousands_separator(self):
+        self.assertEqual(ai_bridge.parse_answer("DECISION: SELL\nSTOP_LOSS: 2,650.50\nTAKE_PROFIT: 2,600")[2:],
+                         (2650.5, 2600.0))
+        self.assertEqual(ai_bridge.to_price("1,0850"), 1.085)            # decimal comma still works
+        self.assertEqual(ai_bridge.to_price("1.0850"), 1.085)
+
+    def test_claude_read_is_scoped_to_request_folder(self):
+        argv, *_ = ai_bridge.build_claude({"bin": "claude"}, Path("/tmp/req"), "p", [], True, ["reuters.com"])
+        allowed = argv[argv.index("--allowedTools") + 1]
+        self.assertIn("Read(./**)", allowed)
+        self.assertNotIn(",Read,", "," + allowed + ",")
+
+    def test_bias_on_suffixed_symbol_is_recorded(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from learning import Bar, Brain, parse_research
+        from test_learning import T0, write_bars
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "m").mkdir()
+            write_bars(d / "m" / "XAUUSD_m_D1.csv", [Bar(T0 - (20 - i) * 86400, 2600, 2610, 2590, 2600) for i in range(20)], False)
+            write_bars(d / "m" / "XAUUSD_m_M15.csv", [Bar(T0, 2600, 2600, 2600, 2600)], False)
+            b = Brain(d / "s", ["gemini"])
+            r = parse_research("WATCHLIST_ADD: NONE\nBIAS: XAUUSD=BULLISH P_UP=70")
+            b.record_biases("2026-12-01", "gemini", r["bias"], d / "m", r["p_up"], ["XAUUSD.m", "EURUSD.m"])
+            rec = list(b.stats()["pending_bias"].values())
+            self.assertEqual((rec[0]["symbol"], rec[0]["p_up"]), ("XAUUSD.m", 0.7))
+
+
 if __name__ == "__main__":
     unittest.main()

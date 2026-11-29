@@ -100,10 +100,10 @@ DEFAULT_CONFIG: dict = {
     },
 }
 
-DECISION_RE = re.compile(r"DECISION\s*[:\-]\s*\**\s*(BUY|SELL|HOLD)", re.I)
+DECISION_RE = re.compile(r"DECISION\s*[:\-]\s*\**\s*(BUY|SELL|HOLD)\b(?!\s*(?:/|or\b))", re.I)
 CONF_RE = re.compile(r"CONFIDENCE\s*[:\-]\s*\**\s*(\d{1,3})", re.I)
-SL_RE = re.compile(r"STOP[_\s]*LOSS\s*[:\-]\s*\**\s*([0-9]+(?:[.,][0-9]+)?)", re.I)
-TP_RE = re.compile(r"TAKE[_\s]*PROFIT\s*[:\-]\s*\**\s*([0-9]+(?:[.,][0-9]+)?)", re.I)
+SL_RE = re.compile(r"STOP[_\s]*LOSS\s*[:\-]\s*\**\s*([0-9][0-9,]*(?:\.[0-9]+)?)", re.I)
+TP_RE = re.compile(r"TAKE[_\s]*PROFIT\s*[:\-]\s*\**\s*([0-9][0-9,]*(?:\.[0-9]+)?)", re.I)
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 CODEX_MODEL_RE = re.compile(r"^\s*model\s*:\s*(\S+)", re.I | re.M)
 LIMIT_RE = re.compile(r"\b429\b|rate.?limit|quota|resource.?exhausted|usage.?limit|too many requests|capacity|"
@@ -157,9 +157,25 @@ def parse_answer(text: str) -> tuple[str, int, float, float]:
     if dec not in ("BUY", "SELL", "HOLD"):
         return "ERROR", 0, 0.0, 0.0
     conf = int(last(CONF_RE) or 0)
-    sl = float((last(SL_RE) or "0").replace(",", "."))
-    tp = float((last(TP_RE) or "0").replace(",", "."))
+    sl, tp = to_price(last(SL_RE)), to_price(last(TP_RE))
     return dec, max(0, min(conf, 100)), sl, tp
+
+
+def to_price(raw: str | None) -> float:
+    """'2,650.50' -> 2650.5 (thousands), '1,0850' -> 1.085 (decimal comma), '2,650' -> 2650."""
+    if not raw:
+        return 0.0
+    raw = raw.strip().rstrip(",")
+    if "." in raw:
+        raw = raw.replace(",", "")
+    elif raw.count(",") == 1 and len(raw.split(",")[1]) != 3:
+        raw = raw.replace(",", ".")
+    else:
+        raw = raw.replace(",", "")
+    try:
+        return float(raw)
+    except ValueError:
+        return 0.0
 
 
 def read_kv(path: Path) -> dict:
@@ -274,9 +290,10 @@ def build_codex(spec, workdir: Path, prompt: str, images: list[Path], web: bool,
 
 def build_claude(spec, workdir: Path, prompt: str, images: list[Path], web: bool, domains: list[str]):
     tools = "Read,WebSearch,WebFetch" if web else "Read"
-    allowed = tools
+    read = "Read(./**)"                       # only files under the request folder (cwd); ~/.ssh etc. are denied
+    allowed = f"{read},WebSearch,WebFetch" if web else read
     if web and domains:                       # WebFetch only to allowlisted hosts; anything else is denied
-        allowed = "Read,WebSearch," + ",".join(f"WebFetch(domain:{h})" for d in domains for h in (d, "www." + d))
+        allowed = f"{read},WebSearch," + ",".join(f"WebFetch(domain:{h})" for d in domains for h in (d, "www." + d))
     argv = [spec["bin"], "-p", "--output-format", "json", "--no-session-persistence",
             "--tools", tools, "--allowedTools", allowed, "--permission-mode", "dontAsk"]
     if spec.get("model"):
@@ -319,11 +336,18 @@ async def run_cli(name: str, spec: dict, workdir: Path, prompt: str, images: lis
         *argv, cwd=str(workdir),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         env={**os.environ, "NO_COLOR": "1", "TERM": "dumb", **(spec.get("env") or {})},
+        start_new_session=(os.name != "nt"),
     )
     try:
         out, err = await asyncio.wait_for(proc.communicate(stdin_text.encode("utf-8")), timeout)
     except asyncio.TimeoutError:
-        proc.kill()
+        try:
+            if os.name != "nt":
+                os.killpg(proc.pid, 9)            # the CLI and every child it started
+            else:
+                proc.kill()
+        except ProcessLookupError:
+            pass
         await proc.wait()
         raise RuntimeError(f"timed out after {timeout}s")
     file_text = ""
@@ -689,7 +713,9 @@ SOURCES: the URLs you used, comma separated
             self.brain._append("sources", date=date, ai=ai, model=model, answer_sha=sha256(text), urls=urls,
                                off_allowlist=self.off_allowlist(urls))
             if r["ok"]:
-                self.brain.record_biases(date, ai, r["bias"], self.sub("market"), r["p_up"])
+                known = (self.brain.stats()["watchlist"] or []) + \
+                    [s for s in read_text(self.sub("context") / "symbols_available.txt").splitlines() if s.strip()]
+                self.brain.record_biases(date, ai, r["bias"], self.sub("market"), r["p_up"], known)
                 if r["lessons"]:
                     (self.state / f"lessons_{ai}.md").write_text(
                         f"{date}:\n" + "\n".join(f"- {x}" for x in r["lessons"]) + "\n", encoding="utf-8")

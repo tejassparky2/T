@@ -8,7 +8,7 @@ remaining report/notes items (v4), then a champion/challenger system and an own-
 - **Branch:** `ccr-afb9090d-3wj6x6` (based on `main` at `561c289`, the merge of your PR #1). Not merged, no PR opened.
   To pick it up: `git fetch origin ccr-afb9090d-3wj6x6 && git checkout ccr-afb9090d-3wj6x6`
 - **Commits:** v3 = "Implement report P0 + P1 ...", v4 = "Implement remaining report and research-note improvements ...".
-- **Tests:** `cd bridge && python3 -m unittest discover -s tests` passes 63/63. The bridge was also run end to end with
+- **Tests:** `cd bridge && python3 -m unittest discover -s tests` passes 67/67. The bridge was also run end to end with
   fake `codex`/`claude`/`gemini` scripts that mimic each CLI's output format.
 - **EA NOT COMPILED.** There's no MetaEditor in the container. Braces and parentheses balance, and every new function
   is defined and used, but the user must compile with F7 and run it on demo. Do this first if anything breaks.
@@ -133,6 +133,23 @@ HKUDS/AI-Trader is now a social / copy-trading platform for agents (ai4trade.ai)
   - CooldownPeriod, StoplossGuard and MaxDrawdown are already covered (cooldown, loss streak + daily stop, drawdown halt)
   - LowProfitPairs (lock a losing pair) rejected: noise-chasing at these sample sizes
 - **Tests:** 63 pass (`tests/test_bridge.py` added: pause, doubling, reset, fallback-while-paused, export).
+
+## v7: proposals for cross-agent judging + fixes from Gemini's audit
+- The owner asked for a suggestion that other agents can judge. See `proposals/`:
+  - `README.md`: index of the Claude / Codex / Gemini proposals and facts checked
+  - `claude.md`: my proposal
+  - `JUDGING.md`: weighted rubric and scorecard
+  - `judgements/`: where judges write
+- Branches found: `codex/trivote-long-term-proposal` (a839e8b, document only) and `gemini-v3-arm` (a2d9765, audit + v3 code,
+  28 tests pass).
+- **Gemini CLI personal accounts dead since 18 Jun 2026** (confirmed). Use a paid key via `providers.gemini.env`, `agy`, or Gemini's API providers.
+- Fixed (found by Gemini's audit, still present here), with tests in `tests/test_bridge.py`; 67 tests pass:
+  - echoed template parsed as BUY (`DECISION_RE` now rejects "BUY or …", "BUY/…")
+  - gold thousands separators (`to_price`)
+  - suffixed-symbol biases dropped (`record_biases(known=…)`)
+  - process-group kill on timeout
+  - Claude `Read(./**)` only
+  - EA: no new entry after a failed opposite close
 
 ## Judgement calls (check that you agree)
 1. Drought mode stays **off**; if enabled it's a 0.25× slice tracked as `_drought`.

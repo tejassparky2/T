@@ -1622,15 +1622,20 @@ class Brain:
 
     # ---------------------------------------------------------------- daily research
     def record_biases(self, date: str, ai: str, biases: dict[str, str], market_dir: Path,
-                      p_up: dict[str, float] | None = None):
+                      p_up: dict[str, float] | None = None, known: list[str] | None = None):
+        """known: broker symbol names (watchlist + available) to map 'XAUUSD' back to e.g. 'XAUUSD.m'."""
         p_up = p_up or {}
-        for sym, bias in biases.items():
+        names = {norm_symbol(k): k for k in (known or [])}
+        for key0, bias in biases.items():
+            sym = names.get(norm_symbol(key0)) or next((v for k, v in names.items() if k.startswith(norm_symbol(key0))
+                                                        or norm_symbol(key0).startswith(k)), key0)
+            pu = p_up.get(key0)
             key = file_key(sym)
             m15 = read_bars(Path(market_dir) / f"{key}_M15.csv", drop_forming=False)
             d1 = read_bars(Path(market_dir) / f"{key}_D1.csv", drop_forming=False)
             if not m15 or len(d1) < 16:
                 continue
-            extra = {"p_up": p_up[sym]} if sym in p_up else {}
+            extra = {"p_up": pu} if pu is not None else {}
             self._append("bias", id=f"{date}:{ai}:{sym}", ai=ai, symbol=sym, market_key=key, bias=bias,
                          entry=m15[-1].close, d1_bar_time=d1[-1].time, d1_atr=atr_from_bars(d1[:-1]), **extra)
 

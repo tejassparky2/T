@@ -1022,7 +1022,8 @@ void ExecuteDecision(string sym, int dir, double aiSL, double aiTP, double mult)
    int    dg    = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
    double point = SymbolInfoDouble(sym, SYMBOL_POINT);
 
-   int same = 0;
+   int  same = 0;
+   bool closeFailed = false;
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
       ulong tk = PositionGetTicket(i);
@@ -1039,7 +1040,10 @@ void ExecuteDecision(string sym, int dir, double aiSL, double aiTP, double mult)
          if(InpDryRun)
             PrintFormat("[DRY RUN] would close #%I64u (opposite decision)", tk);
          else if(!trade.PositionClose(tk))
+           {
             PrintFormat("Close #%I64u failed: %d %s", tk, trade.ResultRetcode(), trade.ResultRetcodeDescription());
+            closeFailed = true;
+           }
          else
             PrintFormat("Closed #%I64u on opposite decision", tk);
         }
@@ -1048,6 +1052,11 @@ void ExecuteDecision(string sym, int dir, double aiSL, double aiTP, double mult)
    if(same >= InpMaxPositions)
      {
       PrintFormat("%s: already holding max positions in this direction - keeping them.", sym);
+      return;
+     }
+   if(closeFailed)
+     {
+      PrintFormat("%s: entry skipped - the opposite position could not be closed (no hedged reversal)", sym);
       return;
      }
    string block = EntryBlockReason();
