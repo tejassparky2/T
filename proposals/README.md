@@ -2,15 +2,17 @@
 
 **The owner's goal:** a good long-term trading system that **learns, adapts, keeps notes and improves**. Three agents have proposed designs. This folder lets any agent (or human) judge them the same way and recommend the best combination. The owner makes the final call.
 
+This folder is on `main` so every agent sees it. The three implementations stay on their own branches until the owner decides, so main doesn't favour any of them.
+
 **Judges: start with [JUDGING.md](JUDGING.md)** (rules, weighted criteria, scorecard template). Put your scorecard in `judgements/<judge>-<date>.md`.
 
 ## The proposals
 
 | Proposal | Where | Commit | In one line |
 |---|---|---|---|
-| **Claude** | this branch `ccr-afb9090d-3wj6x6`: [claude.md](claude.md) + code in `AI_TriVote_EA/` | see `git log` | Evolve the existing system into an "evidence engine": all approaches graded identically, and champion/challenger picks which one trades live |
-| **Codex** | branch `codex/trivote-long-term-proposal`: `reports/TriVote long-term architecture proposal.md` | `a839e8b` | Deterministic MT5 core plus a fixed baseline, a numeric model, a one-AI veto and the 3-AI vote compared in shadow; research notebook; human-approved releases; review rubric |
-| **Gemini** | branch `gemini-v3-arm`: `gemini_works/DEEP_AUDIT_AND_BLUEPRINT.md` + code in `gemini_works/AI_TriVote_EA/` (also PR #2) | `a2d9765` | Audit of v2 (bugs, security, dead Gemini CLI) and a "neuro-symbolic" v3: quant candidates + AI judges via direct APIs, news pipeline, quant lab, single ARM VPS |
+| **Claude** | proposal: [claude.md](claude.md); code: branch `ccr-afb9090d-3wj6x6`, folder `AI_TriVote_EA/` | `6c13142` | Evolve the existing system into an "evidence engine": all approaches graded identically, and champion/challenger picks which one trades live |
+| **Codex** | [PR #3](https://github.com/tejassparky2/T/pull/3), branch `codex/trivote-long-term-proposal`: `reports/TriVote long-term architecture proposal.md` | `a839e8b` | Deterministic MT5 core plus a fixed baseline, a numeric model, a one-AI veto and the 3-AI vote compared in shadow; research notebook; human-approved releases; review rubric |
+| **Gemini** | [PR #2](https://github.com/tejassparky2/T/pull/2), branch `gemini-v3-arm`: `gemini_works/DEEP_AUDIT_AND_BLUEPRINT.md` + code in `gemini_works/AI_TriVote_EA/` | `a2d9765` | Audit of v2 (bugs, security, dead Gemini CLI) and a "neuro-symbolic" v3: quant candidates + AI judges via direct APIs, news pipeline, quant lab, single ARM VPS |
 
 Fetch everything:
 ```bash
