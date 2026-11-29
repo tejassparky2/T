@@ -30,7 +30,7 @@ MT5 is a Windows program, but MetaQuotes officially supports running it on Linux
 
 **VPS size:** at least 2 vCPU and 4 GB RAM (MT5 under Wine plus 3 CLIs running at once). Ubuntu 22.04 or 24.04.
 
-**x86_64 (AMD/Intel) is the supported setup.** Check with `uname -m`. If it says `aarch64` (ARM, e.g. Oracle's free **Ampere A1**), see [ARM / Oracle free tier](#arm--oracle-cloud-free-tier-ampere-a1-experimental) below.
+**x86_64 (AMD/Intel) is the supported setup.** Check with `uname -m`. If you have **two Oracle free servers** (an x86 micro + ARM), use the [split setup](#two-free-oracle-vps-x86-micro--arm-best-free-setup). If you only have ARM, see [ARM / Oracle free tier](#arm--oracle-cloud-free-tier-ampere-a1-experimental) below.
 
 **Oracle Cloud notes:**
 - Don't open port 3389 to the internet. Oracle's Ubuntu images block it by default (`iptables`), and that's good. Connect Remote Desktop through SSH instead:
@@ -99,6 +99,49 @@ journalctl --user -u ai-bridge -f          # live log
 MT5 must also be running. Add it to XFCE's *Session and Startup → Application Autostart*, or just keep the Remote Desktop session open: closing the RDP window keeps the session running, logging out doesn't.
 
 ---
+
+## Two free Oracle VPS: x86 micro + ARM (best free setup)
+If you have **both** Oracle Always Free servers, split the work. Nothing gets emulated:
+
+| Server | Runs | Why |
+|---|---|---|
+| **x86 micro** (`VM.Standard.E2.1.Micro`, 1/8 OCPU, 1 GB) | MT5 + the EA under normal Wine, on a virtual screen | MT5 is x86, so it runs natively. No emulator, no ARM crashes. |
+| **ARM** (Ampere A1, 4 cores, 12 GB) | The 3 AI CLIs + the bridge | That's the heavy part, and it runs natively on ARM |
+
+The ARM server mounts the micro's `~/.mt5` folder over SSH (`sshfs`, reconnects by itself), so the bridge reads the EA's requests as local files and needs no config.
+
+```
+x86 micro:  MT5 + EA ──writes──▶ ~/.mt5/.../MQL5/Files/AIBridge
+                                          ▲ sshfs (SSH)
+ARM:        ai_bridge.py ──▶ codex / claude / gemini ──▶ response.txt
+```
+
+**1. On the x86 micro** (as `ubuntu`):
+```bash
+git clone <this repo> ~/T && cd ~/T/AI_TriVote_EA/bridge/split
+bash setup_mt5_x86_micro.sh
+```
+This adds 4 GB swap, a virtual screen, the Openbox window manager and VNC, plus a service that **restarts MT5 automatically if it crashes** and starts it on boot. Follow the printed steps:
+- Open a VNC tunnel: `ssh -L 5901:localhost:5901 ubuntu@MICRO_IP`, then point a VNC viewer at `localhost:5901`
+- Run `DISPLAY=:1 ~/mt5linux.sh` and click through the MT5 installer
+- Log in to your broker, then install and attach the EA
+- Close MT5, then run `systemctl --user enable --now mt5`
+
+**2. On the ARM server:**
+```bash
+git clone <this repo> ~/T && cd ~/T/AI_TriVote_EA/bridge/split
+bash setup_ai_arm.sh ubuntu@MICRO_IP          # use the private IP if both are in the same VCN
+```
+The first run prints one line to paste on the micro, which authorises the SSH key. Then run the script again. After that, log in to the 3 AIs, run `python3 ai_bridge.py --test`, and finally `systemctl --user enable --now ai-bridge`.
+
+**Tips for the 1 GB micro:**
+- Attach the EA to **one** chart and close every other chart. The EA opens its own 4.
+- In **Tools → Options → Charts**, set *Max bars in chart* to `5000`
+- Use EA inputs `InpShotWidth=1280`, `InpShotHeight=720`
+- MT5 will start slowly (1/8 OCPU), but once it's running it barely uses CPU between bars
+- Check memory with `free -h` on the micro. If swap is heavily used all the time, the micro is too small; consider a paid 1-2 GB x86 VPS.
+
+Logs: `journalctl --user -u mt5 -f` (micro), `journalctl --user -u ai-bridge -f` (ARM).
 
 ## ARM / Oracle Cloud free tier (Ampere A1), experimental
 MT5 is an x86 Windows program, so on ARM it needs an emulator. MetaQuotes doesn't support this. These two routes come from the community. **Run on a demo account for a few days before trusting it.**
