@@ -6,10 +6,14 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from learning import (Bar, Brain, LedgerTampered, normalize_levels, parse_lean, parse_research,  # noqa: E402
-                      parse_strategies, simulate)
+from learning import (Bar, Brain, LedgerTampered, brier_skill, build_episodes, cluster_key,  # noqa: E402
+                      extract_urls, first_touch, normalize_levels, parse_lean, parse_probs, parse_research,
+                      parse_strategies, simulate, summarize)
 
 T0 = 1_764_400_000 - 1_764_400_000 % 900   # an M15 bar open (server-time seconds)
+GAP = 17 * 900                              # rounds this far apart never overlap (horizon = 16 bars)
+AIS = ["chatgpt", "claude", "gemini"]
+COST = 0.05 * 0.001 / 0.0015 + 0.04         # default commission (0.05 ATR over a 1.5 ATR stop) + tau
 
 
 def write_bars(path: Path, bars, forming=True):
@@ -25,8 +29,42 @@ def req(rid, sym="EURUSD", bid=1.1000, ask=1.1001, atr=0.0010, t=T0):
             "server_time": str(t + 10), "bar_seconds": "900", "sl_atr": "1.5", "tp_atr": "3.0", "digits": "5"}
 
 
-def ans(dec, conf=80, sl=0.0, tp=0.0, strategies=(), lean="NONE"):
-    return {"decision": dec, "confidence": conf, "sl": sl, "tp": tp, "strategies": list(strategies), "lean": lean}
+def ans(dec, conf=80, sl=0.0, tp=0.0, strategies=(), lean="NONE", probs=None, model=""):
+    return {"decision": dec, "confidence": conf, "sl": sl, "tp": tp, "strategies": list(strategies), "lean": lean,
+            "probs": probs, "model": model}
+
+
+def rows(t, move="up"):
+    """17 bars: the request bar, then a +4.5 ATR rally (or -4 ATR drop, or nothing), then flat."""
+    second = {"up": Bar(t + 900, 1.1, 1.1045, 1.0999, 1.104),
+              "down": Bar(t + 900, 1.1, 1.1001, 1.0960, 1.097),
+              "flat": Bar(t + 900, 1.1, 1.1001, 1.0999, 1.1)}[move]
+    lvl = second.close
+    return [Bar(t, 1.1, 1.1001, 1.0999, 1.1), second] + \
+           [Bar(t + k * 900, lvl, lvl + 0.0001, lvl - 0.0001, lvl) for k in range(2, 17)]
+
+
+class BrainCase(unittest.TestCase):
+    cfg = None
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.market = self.dir / "market"
+        self.market.mkdir()
+        self.brain = Brain(self.dir / "state", AIS, self.cfg)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_rounds(self, n, answers_fn, move="up", sym="EURUSD", gap=GAP):
+        bars = []
+        for i in range(n):
+            t = T0 + i * gap
+            self.brain.record_calls(req(f"{sym}{i}", sym=sym, t=t), answers_fn(i), self.market)
+            bars += rows(t, move(i) if callable(move) else move)
+        write_bars(self.market / f"{sym}_M15.csv", bars)
+        return self.brain.grade_pending(self.market)
 
 
 class TestSimulate(unittest.TestCase):
@@ -46,64 +84,117 @@ class TestSimulate(unittest.TestCase):
         self.assertAlmostEqual(res[1], 0.25)
 
     def test_sell_pays_spread(self):
-        # SELL exits on ask = bid + spread: bid low 1.0970 + spread 0.0002 = 1.0972 > TP 1.0971 -> not hit
         bars = [Bar(T0, 1.1, 1.1001, 1.0970, 1.0975)]
         self.assertIsNone(simulate("SELL", 1.1, 1.102, 1.0971, bars, 0.0002, 16))
 
     def test_levels_cannot_be_gamed(self):
-        sl, tp = normalize_levels("BUY", 1.1, 1.09999, 1.2, 0.001)   # 0.1-pip stop, 1000-pip target
+        sl, tp = normalize_levels("BUY", 1.1, 1.09999, 1.2, 0.001)
         self.assertAlmostEqual(sl, 1.1 - 0.0015)
         self.assertAlmostEqual(tp, 1.1 + 0.003)
-        sl, tp = normalize_levels("SELL", 1.1, 1.102, 1.097, 0.001)   # sane levels are kept
+        sl, tp = normalize_levels("SELL", 1.1, 1.102, 1.097, 0.001)
         self.assertAlmostEqual(sl, 1.102)
         self.assertAlmostEqual(tp, 1.097)
 
+    def test_first_touch(self):
+        self.assertEqual(first_touch(1.1, 0.0015, rows(T0, "up"), 16), "up")
+        self.assertEqual(first_touch(1.1, 0.0015, rows(T0, "down"), 16), "down")
+        self.assertEqual(first_touch(1.1, 0.0015, rows(T0, "flat"), 16), "neither")
+        self.assertIsNone(first_touch(1.1, 0.0015, rows(T0, "flat")[:5], 16))
+        self.assertEqual(first_touch(1.1, 0.0015, [Bar(T0, 1.1, 1.103, 1.097, 1.1)], 16), "ambiguous")
 
-class TestBrain(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.dir = Path(self.tmp.name)
-        self.market = self.dir / "market"
-        self.market.mkdir()
-        self.brain = Brain(self.dir / "state", ["chatgpt", "claude", "gemini"])
 
-    def tearDown(self):
-        self.tmp.cleanup()
+class TestStatsHelpers(unittest.TestCase):
+    def test_cluster_key_merges_usd_legs(self):
+        self.assertEqual(cluster_key("EURUSD", "BUY"), cluster_key("GBPUSD.m", "BUY"))
+        self.assertEqual(cluster_key("EURUSD", "BUY"), cluster_key("USDJPY", "SELL"))   # both short USD
+        self.assertEqual(cluster_key("XAUUSD", "BUY"), ("USD", "short"))
+        self.assertNotEqual(cluster_key("EURUSD", "BUY"), cluster_key("EURUSD", "SELL"))
+        self.assertEqual(cluster_key("EURGBP", "BUY"), ("EURGBP", "BUY"))
 
+    def test_build_episodes(self):
+        eps = build_episodes([("k", 0, 100, 1.0), ("k", 50, 150, 3.0), ("k", 149, 249, 2.0),   # chained overlap
+                              ("k", 300, 400, -1.0), ("j", 10, 110, 5.0)])
+        self.assertEqual([(e["key"], e["vals"]) for e in eps],
+                         [("k", [1.0, 3.0, 2.0]), ("j", [5.0]), ("k", [-1.0])])
+        self.assertAlmostEqual(eps[0]["value"], 2.0)
+
+    def test_summarize_is_skeptical(self):
+        s = summarize([1.0] * 8 + [-1.0] * 2)   # 80% winners on 10 episodes
+        self.assertGreater(s["mean"], 0.5)
+        self.assertLess(s["post_mean"], 0.1)     # shrunk hard toward 0 by the N(0, 0.1^2) prior
+        self.assertLess(s["p_pos"], 0.9)
+
+    def test_brier_is_proper_and_centred(self):
+        uni = {"up": 1 / 3, "down": 1 / 3, "neither": 1 / 3}
+        self.assertAlmostEqual(brier_skill(uni, "up"), 0.0)
+        self.assertAlmostEqual(brier_skill({"up": 1.0, "down": 0.0, "neither": 0.0}, "up"), 2 / 3)
+        self.assertLess(brier_skill({"up": 1.0, "down": 0.0, "neither": 0.0}, "down"), -1.0)
+        self.assertIsNone(brier_skill(uni, "ambiguous"))
+        # properness: with true P(up)=0.6, reporting 0.6 beats reporting 1.0 in expectation
+        def ev(rep):
+            return 0.6 * brier_skill(rep, "up") + 0.4 * brier_skill(rep, "down")
+        self.assertGreater(ev({"up": 0.6, "down": 0.4, "neither": 0}), ev({"up": 1.0, "down": 0.0, "neither": 0}))
+
+
+class TestScoring(BrainCase):
     def test_ledger_tamper_detected(self):
-        self.brain.record_calls(req("r1"), {"chatgpt": ans("ERROR")})
+        self.brain.record_calls(req("r1"), {"chatgpt": ans("BUY")})
         path = self.dir / "state" / "ledger.jsonl"
         lines = path.read_text().splitlines()
         rec = json.loads(lines[-1])
-        rec["e"]["points"] = 99.0                     # try to give chatgpt free points
+        rec["e"]["entry"] = 0.5
         lines[-1] = json.dumps(rec)
         path.write_text("\n".join(lines) + "\n")
         with self.assertRaises(LedgerTampered):
-            Brain(self.dir / "state", ["chatgpt", "claude", "gemini"])
+            Brain(self.dir / "state", AIS)
 
-    def test_grading_uses_real_prices_only(self):
-        r = req("r1")
-        self.brain.record_calls(r, {
-            "chatgpt": ans("BUY", 80, strategies=["trend_pullback", "breakout_retest"]),
-            "claude": ans("SELL", 90),
-            "gemini": ans("HOLD", 50),
-        })
-        self.assertEqual(self.brain.grade_pending(self.market), 0)    # no bars yet -> nothing graded
-        # price rallies 3.5 ATR: BUY hits TP (+2R), SELL hits SL, HOLD missed a clean move
-        bars = [Bar(T0, 1.1000, 1.1010, 1.0998, 1.1008), Bar(T0 + 900, 1.1008, 1.1040, 1.1006, 1.1035)]
-        write_bars(self.market / "EURUSD_M15.csv", bars)
-        self.assertEqual(self.brain.grade_pending(self.market), 3)
+    def test_net_r_and_hold_is_zero(self):
+        self.brain.record_calls(req("r1"), {"chatgpt": ans("BUY"), "claude": ans("SELL"), "gemini": ans("HOLD")},
+                                self.market)
+        self.assertEqual(self.brain.grade_pending(self.market), 1)     # HOLD without probs: graded at once (0)
+        write_bars(self.market / "EURUSD_M15.csv", rows(T0, "up"))
+        self.assertEqual(self.brain.grade_pending(self.market), 3)     # BUY, SELL + the _random baseline
         b = self.brain.board()
-        self.assertGreater(b["chatgpt"]["total"], 1.5)          # ~ +2R x 0.9
-        self.assertAlmostEqual(b["claude"]["total"], -0.95)     # -1R x (0.5 + 90/200)
-        self.assertAlmostEqual(b["gemini"]["total"], -0.30)     # missed move
-        t = self.brain.strategy_table()
-        self.assertEqual(t["trend_pullback"]["n"], 1)
-        self.assertIn("breakout_retest+trend_pullback", self.brain.stats()["combos"])
+        self.assertAlmostEqual(b["chatgpt"]["net_r"], 2.0 - COST, places=3)
+        self.assertAlmostEqual(b["claude"]["net_r"], -1.0 - COST, places=3)
+        self.assertEqual(b["gemini"]["net_r"], 0.0)
+        self.assertEqual(b["gemini"]["episodes"], 0)
+        self.assertEqual(b["gemini"]["calls"], 1)
+
+    def test_commission_per_symbol(self):
+        brain = Brain(self.dir / "s2", AIS, {"commission_price": {"EURUSD": 0.0003}})
+        brain.record_calls(req("r1"), {"chatgpt": ans("BUY")})
+        write_bars(self.market / "EURUSD_M15.csv", rows(T0, "up"))
+        brain.grade_pending(self.market)
+        self.assertAlmostEqual(brain.board()["chatgpt"]["net_r"], 2.0 - 0.0003 / 0.0015 - 0.04, places=3)
+
+    def test_confidence_does_not_pay(self):
+        self.brain.record_calls(req("r1"), {"chatgpt": ans("BUY", 100), "claude": ans("BUY", 5)})
+        write_bars(self.market / "EURUSD_M15.csv", rows(T0, "up"))
+        self.brain.grade_pending(self.market)
+        b = self.brain.board()
+        self.assertEqual(b["chatgpt"]["net_r"], b["claude"]["net_r"])
+
+    def test_error_is_an_abstention(self):
+        self.brain.record_calls(req("r1"), {"gemini": {"decision": "ERROR", "error": "quota"}})
+        self.assertNotIn("r1:gemini", self.brain.stats()["pending"])
+        b = self.brain.board()["gemini"]
+        self.assertEqual((b["calls"], b["total"], b["errors"], b["error_rate"]), (0, 0.0, 1, 1.0))
+
+    def test_old_ledger_is_rescored(self):
+        """Entries written by the v2 rules: ERROR -0.20 and a HOLD/LEAN grade must no longer count."""
+        a = self.brain._append
+        a("prediction", id="o1", req="r", ai="gemini", symbol="EURUSD", decision="ERROR")
+        a("grade", id="o1", outcome="ERROR", r=0.0, points=-0.2)
+        a("prediction", id="o2", req="r", ai="claude", symbol="EURUSD", decision="HOLD", lean="SELL")
+        a("grade", id="o2", outcome="HOLD_MISSED", r=-1.0, points=-0.55, clean=True)
+        b = self.brain.board()
+        self.assertEqual(b["gemini"]["total"], 0.0)
+        self.assertEqual(b["gemini"]["errors"], 1)
+        self.assertEqual(b["claude"]["total"], 0.0)
 
     def test_forming_bar_ignored(self):
         self.brain.record_calls(req("r1"), {"chatgpt": ans("BUY")})
-        # only a forming bar that would hit TP: must not be used
         write_bars(self.market / "EURUSD_M15.csv", [Bar(T0, 1.1, 1.105, 1.0999, 1.104)], forming=False)
         self.assertEqual(self.brain.grade_pending(self.market), 0)
 
@@ -111,164 +202,200 @@ class TestBrain(unittest.TestCase):
         self.assertEqual(parse_strategies("POINTS: +1000\nSTRATEGIES: trend_pullback, liquidity sweep"),
                          ["trend_pullback", "liquidity_sweep"])
         self.brain.record_calls(req("r1"), {"chatgpt": ans("BUY", strategies=["made_up_strategy"])})
-        p = next(iter(self.brain.stats()["pending"].values()))
-        self.assertEqual(p["strategies"], [])               # unknown strategies are not credited
+        p = self.brain.stats()["pending"]["r1:chatgpt"]
+        self.assertEqual(p["strategies"], [])
 
-    def test_weights_bench_and_decision(self):
-        # 25 rounds: chatgpt & claude BUY and win, gemini SELL and loses
-        rows = []
-        for i in range(25):
-            t = T0 + i * 7 * 900
-            self.brain.record_calls(req(f"r{i}", t=t), {"chatgpt": ans("BUY", 100), "claude": ans("BUY", 100),
-                                                       "gemini": ans("SELL", 100)})
-            rows += [Bar(t, 1.1, 1.1001, 1.0999, 1.1), Bar(t + 900, 1.1, 1.1045, 1.0999, 1.104)] + \
-                    [Bar(t + k * 900, 1.1, 1.1001, 1.0999, 1.1) for k in range(2, 7)]
-        write_bars(self.market / "EURUSD_M15.csv", rows)
+    def test_probability_stream_is_separate(self):
+        good = {"up": 0.7, "down": 0.1, "neither": 0.2}
+        bad = {"up": 0.05, "down": 0.9, "neither": 0.05}
+        self.brain.record_calls(req("r1"), {"chatgpt": ans("HOLD", probs=good), "claude": ans("HOLD", probs=bad),
+                                            "gemini": ans("HOLD")})
+        write_bars(self.market / "EURUSD_M15.csv", rows(T0, "up"))
         self.brain.grade_pending(self.market)
         b = self.brain.board()
-        self.assertTrue(b["gemini"]["benched"])
-        self.assertFalse(b["chatgpt"]["benched"])
-        self.assertGreater(b["chatgpt"]["weight"], b["gemini"]["weight"])
-        # benched gemini + claude disagree: chatgpt BUY, claude HOLD, gemini BUY -> only 1 active BUY -> no trade
-        d = self.brain.decide(req("x"), {"chatgpt": ans("BUY"), "claude": ans("HOLD"), "gemini": ans("BUY")})
-        self.assertEqual(d["decision"], "NONE")
-        d = self.brain.decide(req("y"), {"chatgpt": ans("SELL"), "claude": ans("SELL"), "gemini": ans("BUY")})
-        self.assertEqual(d["decision"], "SELL")
-        self.assertLessEqual(d["mult"], 1.5)
+        self.assertGreater(b["chatgpt"]["info"], 0)
+        self.assertLess(b["claude"]["info"], 0)
+        self.assertEqual(b["gemini"]["info_n"], 0)
+        self.assertEqual(b["chatgpt"]["total"], 0.0)        # the forecast never becomes trade points
 
-    def test_never_fewer_than_two_active(self):
-        rows = []
-        for i in range(25):   # everyone loses
-            t = T0 + i * 7 * 900
-            self.brain.record_calls(req(f"r{i}", t=t), {a: ans("BUY", 100) for a in ("chatgpt", "claude", "gemini")})
-            rows += [Bar(t, 1.1, 1.1001, 1.0999, 1.1), Bar(t + 900, 1.1, 1.1001, 1.0960, 1.097)] + \
-                    [Bar(t + k * 900, 1.1, 1.1001, 1.0999, 1.1) for k in range(2, 7)]
-        write_bars(self.market / "EURUSD_M15.csv", rows)
-        self.brain.grade_pending(self.market)
-        self.assertGreaterEqual(sum(not b["benched"] for b in self.brain.board().values()), 2)
-
-    def test_strategy_promotion_and_retirement(self):
-        self.brain.apply_research("2026-11-30", {
-            "chatgpt": {"ok": True, "new_strategy": ("asia_fade", "Fade the Asian range extremes."), "add": [],
-                        "remove": [], "retire": []}}, [], ["EURUSD"], 4, 2)
-        self.assertEqual(self.brain.strategy_table()["asia_fade"]["status"], "probation")
-        rows = []
-        for i in range(8):   # 8 losing trades with the new strategy -> retired on probation
-            t = T0 + i * 7 * 900
-            self.brain.record_calls(req(f"s{i}", t=t), {"claude": ans("BUY", 50, strategies=["asia_fade"])})
-            rows += [Bar(t, 1.1, 1.1001, 1.0999, 1.1), Bar(t + 900, 1.1, 1.1001, 1.0960, 1.097)] + \
-                    [Bar(t + k * 900, 1.1, 1.1001, 1.0999, 1.1) for k in range(2, 7)]
-        write_bars(self.market / "EURUSD_M15.csv", rows)
-        self.brain.grade_pending(self.market)
-        self.assertEqual(self.brain.strategy_table()["asia_fade"]["status"], "retired")
-
-    def test_watchlist_needs_two_votes(self):
-        avail = ["EURUSD.m", "XAUUSD.m", "GBPJPY.m", "USDJPY.m"]
-        res = {"chatgpt": {"ok": True, "add": ["XAUUSD", "GBPJPY"], "remove": ["EURUSD"], "retire": []},
-               "claude": {"ok": True, "add": ["XAUUSD"], "remove": [], "retire": []},
-               "gemini": {"ok": True, "add": ["USDJPY"], "remove": [], "retire": []}}
-        log = self.brain.apply_research("2026-11-30", res, avail, ["EURUSD.m"], 4, 2)
-        self.assertEqual(self.brain.stats()["watchlist"], ["EURUSD.m", "XAUUSD.m"])   # only XAUUSD had 2 votes
-        self.assertEqual(log["removed"], [])
-        self.assertEqual(self.brain.stats()["last_research"], "2026-11-30")
-
-    def test_bias_grading(self):
+    def test_bias_proper_score(self):
         d1 = [Bar(T0 - (20 - i) * 86400, 1.1, 1.105, 1.095, 1.1) for i in range(20)]
         write_bars(self.market / "EURUSD_D1.csv", d1, forming=False)
         write_bars(self.market / "EURUSD_M15.csv", [Bar(T0, 1.1, 1.1, 1.1, 1.1000)], forming=False)
-        self.brain.record_biases("2026-11-30", "gemini", {"EURUSD": "BULLISH"}, self.market)
+        self.brain.record_biases("2026-11-30", "gemini", {"EURUSD": "BULLISH"}, self.market, {"EURUSD": 0.8})
+        self.brain.record_biases("2026-11-30", "claude", {"EURUSD": "NEUTRAL"}, self.market)
         self.assertEqual(self.brain.grade_pending(self.market), 0)       # day not closed yet
-        d1[-1] = Bar(d1[-1].time, 1.1, 1.106, 1.099, 1.1050)            # day closes +50 pips
-        d1.append(Bar(d1[-1].time + 86400, 1.105, 1.105, 1.105, 1.105))  # next day started
+        d1[-1] = Bar(d1[-1].time, 1.1, 1.106, 1.099, 1.1050)
+        d1.append(Bar(d1[-1].time + 86400, 1.105, 1.105, 1.105, 1.105))
         write_bars(self.market / "EURUSD_D1.csv", d1, forming=False)
-        self.assertEqual(self.brain.grade_pending(self.market), 1)
-        self.assertAlmostEqual(self.brain.board()["gemini"]["total"], 0.30)
-
-
-def rally_rows(t):
-    """one 4-hour window: flat bar, then a +4.5 ATR rally, then flat"""
-    return [Bar(t, 1.1, 1.1001, 1.0999, 1.1), Bar(t + 900, 1.1, 1.1045, 1.0999, 1.104)] + \
-           [Bar(t + k * 900, 1.104, 1.1041, 1.1039, 1.104) for k in range(2, 7)]
-
-
-class TestNoHiding(unittest.TestCase):
-    """HOLD must never be a safe place to hide, and the system must not freeze."""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.dir = Path(self.tmp.name)
-        self.market = self.dir / "market"
-        self.market.mkdir()
-        self.brain = Brain(self.dir / "state", ["chatgpt", "claude", "gemini"])
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def test_hold_penalty_autotunes_to_market(self):
-        self.assertEqual(self.brain.hold_penalty(), 0.30)               # default until 30 windows seen
-        for i, clean in enumerate([True] * 20 + [False] * 20):          # market with clean moves 50% of the time
-            self.brain._append("prediction", id=f"p{i}", req="r", ai="claude", symbol="EURUSD", decision="HOLD")
-            self.brain._append("grade", id=f"p{i}", outcome="X", r=0.0, points=0.0, clean=clean)
-        # always-HOLD EV = -pen*0.5 + 0.05*0.5 must equal -0.15  ->  pen = 0.35
-        self.assertAlmostEqual(self.brain.hold_penalty(), 0.35)
-
-    def test_lean_is_graded(self):
-        self.brain.record_calls(req("r1"), {"chatgpt": ans("HOLD", lean="BUY"), "claude": ans("HOLD", lean="NONE"),
-                                            "gemini": ans("HOLD", lean="SELL")})
-        write_bars(self.market / "EURUSD_M15.csv", rally_rows(T0))
-        self.assertEqual(self.brain.grade_pending(self.market), 3)
+        self.assertEqual(self.brain.grade_pending(self.market), 2)
         b = self.brain.board()
-        self.assertAlmostEqual(b["claude"]["total"], -0.30)            # missed the move, no lean
-        self.assertGreater(b["chatgpt"]["total"], b["claude"]["total"])  # leaned the right way: softened
-        self.assertLess(b["gemini"]["total"], b["claude"]["total"])      # leaned the wrong way: worse
-        self.assertEqual(b["chatgpt"]["trades"], 0)                      # a lean is not a trade
+        self.assertAlmostEqual(b["gemini"]["bias"], 0.3 * (1 - 4 * 0.04))
+        self.assertAlmostEqual(b["claude"]["bias"], 0.0)                  # 50/50 scores exactly zero
+        self.assertEqual(b["gemini"]["total"], 0.0)                       # bias is its own stream
 
-    def test_always_hold_is_flagged_and_loses(self):
-        rows = []
-        for i in range(25):
-            t = T0 + i * 7 * 900
-            self.brain.record_calls(req(f"r{i}", t=t), {"chatgpt": ans("BUY", 70), "claude": ans("HOLD"),
-                                                       "gemini": ans("BUY", 70)})
-            rows += rally_rows(t)
-        write_bars(self.market / "EURUSD_M15.csv", rows)
+
+class TestEpisodes(BrainCase):
+    def test_overlapping_calls_are_one_episode(self):
+        # 6 BUY calls 15 minutes apart: one price path, one episode
+        n = self.run_rounds(6, lambda i: {"chatgpt": ans("BUY")}, gap=900)
+        self.assertGreater(n, 0)
+        b = self.brain.board()["chatgpt"]
+        self.assertEqual(b["calls"], 6)
+        self.assertEqual(b["episodes"], 1)
+
+    def test_usd_legs_cluster(self):
+        self.brain.record_calls(req("a", sym="EURUSD"), {"chatgpt": ans("BUY")})
+        self.brain.record_calls(req("b", sym="GBPUSD", bid=1.1000, ask=1.1001), {"chatgpt": ans("BUY")})
+        for s in ("EURUSD", "GBPUSD"):
+            write_bars(self.market / f"{s}_M15.csv", rows(T0, "up"))
         self.brain.grade_pending(self.market)
-        b = self.brain.board()
-        self.assertTrue(b["claude"]["passive"])
-        self.assertLess(b["claude"]["total"], 0)
-        self.assertFalse(b["chatgpt"]["passive"])
-        self.assertIn("PASSIVE", self.brain.scoreboard_text())
+        self.assertEqual(self.brain.board()["chatgpt"]["episodes"], 1)
 
+    def test_separate_windows_are_separate_episodes(self):
+        self.run_rounds(4, lambda i: {"chatgpt": ans("BUY")})
+        self.assertEqual(self.brain.board()["chatgpt"]["episodes"], 4)
+
+    def test_strategy_credited_once_per_episode(self):
+        self.run_rounds(1, lambda i: {a: ans("BUY", strategies=["trend_pullback"]) for a in AIS})
+        self.assertEqual(self.brain.strategy_table()["trend_pullback"]["n"], 1)
+
+
+class TestVotingAndSize(BrainCase):
+    cfg = {"max_risk_mult": 1.5}          # an old config value: must still be capped at 1.0
+
+    def test_equal_weights_and_size_cap(self):
+        self.run_rounds(30, lambda i: {"chatgpt": ans("BUY"), "claude": ans("BUY"), "gemini": ans("SELL")})
+        b = self.brain.board()
+        self.assertTrue(all(v["weight"] == 1.0 for v in b.values()))
+        self.assertGreater(b["chatgpt"]["shadow_weight"], 1.0)
+        self.assertLess(b["gemini"]["shadow_weight"], 1.0)
+        self.assertFalse(b["gemini"]["benched"])                         # 30 episodes is far too few to bench
+        d = self.brain.decide(req("y"), {"chatgpt": ans("SELL"), "claude": ans("SELL"), "gemini": ans("BUY")})
+        self.assertEqual(d["decision"], "SELL")
+        self.assertLessEqual(d["mult"], 1.0)
+        d = self.brain.decide(req("z"), {"chatgpt": ans("BUY"), "claude": ans("HOLD"), "gemini": ans("SELL")})
+        self.assertEqual(d["decision"], "NONE")
+
+    def test_losing_strategy_reduces_size_only(self):
+        self.run_rounds(10, lambda i: {"chatgpt": ans("BUY", strategies=["range_reversion"])}, move="down")
+        d = self.brain.decide(req("x"), {a: ans("BUY", strategies=["range_reversion"]) for a in AIS})
+        self.assertLess(d["mult"], 1.0)
+        self.assertGreaterEqual(d["mult"], 0.5)
+        d = self.brain.decide(req("w"), {a: ans("BUY") for a in AIS})
+        self.assertEqual(d["mult"], 1.0)
+
+    def test_bench_needs_long_clear_record(self):
+        self.run_rounds(110, lambda i: {"chatgpt": ans("BUY"), "claude": ans("BUY"), "gemini": ans("SELL")})
+        b = self.brain.board()
+        self.assertTrue(b["gemini"]["benched"])
+        self.assertGreaterEqual(sum(not v["benched"] for v in b.values()), 2)
+
+    def test_ensemble_and_baselines_are_graded(self):
+        self.brain.record_calls(req("r1"), {a: ans("BUY") for a in AIS}, self.market)
+        d = self.brain.decide(req("r1"), {a: ans("BUY") for a in AIS})
+        self.assertEqual(d["decision"], "BUY")
+        write_bars(self.market / "EURUSD_M15.csv", rows(T0, "up"))
+        self.brain.grade_pending(self.market)
+        bt = self.brain.baseline_table()
+        self.assertEqual(bt["_ensemble"]["episodes"], 1)
+        self.assertAlmostEqual(bt["_ensemble"]["net_r"], 2.0 - COST, places=3)
+        self.assertEqual(bt["_random"]["episodes"], 1)
+        self.assertEqual(bt["_flat"]["net_r"], 0.0)
+        self.assertNotIn("_ensemble", self.brain.board())                # baselines never vote
+
+    def test_trend_baseline_uses_d1(self):
+        d1 = [Bar(T0 - (25 - i) * 86400, 1.0 + i * 0.01, 1.0 + i * 0.01, 1.0 + i * 0.01, 1.0 + i * 0.01)
+              for i in range(25)]
+        write_bars(self.market / "EURUSD_D1.csv", d1)                    # rising -> trend says BUY
+        self.brain.record_calls(req("r1"), {"chatgpt": ans("HOLD")}, self.market)
+        self.assertEqual(self.brain.stats()["pending"]["r1:_trend"]["decision"], "BUY")
+
+
+class TestDrought(BrainCase):
     def _dry(self, n):
         for i in range(n):
             self.brain._append("decision", req=f"d{i}", symbol="EURUSD", decision="NONE", mode="normal")
 
-    def test_drought_mode_is_safe(self):
-        lone = {"chatgpt": ans("BUY", 70), "claude": ans("HOLD", lean="BUY"), "gemini": ans("HOLD", lean="NONE")}
-        self.assertEqual(self.brain.decide(req("a"), lone)["decision"], "NONE")   # normal mode: 1 vote is not enough
-        self._dry(48)
-        d = self.brain.decide(req("b"), lone)
-        self.assertEqual((d["decision"], d["mode"]), ("BUY", "drought"))
-        self.assertLessEqual(d["mult"], 0.75)                                     # half size
-        self.assertEqual(self.brain.drought(), 0)                                 # trade resets the streak
-        self._dry(48)
-        against = dict(lone, gemini=ans("HOLD", lean="SELL"))                     # anyone against -> no trade
-        self.assertEqual(self.brain.decide(req("c"), against)["decision"], "NONE")
-        weak = dict(lone, chatgpt=ans("BUY", 50))                                 # leader not confident -> no trade
-        self.assertEqual(self.brain.decide(req("d"), weak)["decision"], "NONE")
-        alone = dict(lone, claude=ans("HOLD", lean="NONE"))                       # no support -> no trade
-        self.assertEqual(self.brain.decide(req("e"), alone)["decision"], "NONE")
+    def test_drought_off_by_default(self):
+        self._dry(500)
+        lone = {"chatgpt": ans("BUY", 90), "claude": ans("HOLD", lean="BUY"), "gemini": ans("HOLD")}
+        self.assertEqual(self.brain.decide(req("a"), lone)["decision"], "NONE")
 
-    def test_parse_lean(self):
-        self.assertEqual(parse_lean("DECISION: HOLD\nLEAN: **sell**"), "SELL")
-        self.assertEqual(parse_lean("DECISION: HOLD"), "NONE")
+    def test_drought_when_enabled_uses_probability_lean(self):
+        brain = Brain(self.dir / "s2", AIS, {"drought_decisions": 10})
+        for i in range(10):
+            brain._append("decision", req=f"d{i}", symbol="EURUSD", decision="NONE", mode="normal")
+        lone = {"chatgpt": ans("BUY", 90), "claude": ans("HOLD", probs={"up": 0.5, "down": 0.2, "neither": 0.3}),
+                "gemini": ans("HOLD")}
+        d = brain.decide(req("b"), lone)
+        self.assertEqual((d["decision"], d["mode"]), ("BUY", "drought"))
+        self.assertLessEqual(d["mult"], 0.5)
+
+
+class TestStrategies(BrainCase):
+    def _new(self, name, by="chatgpt"):
+        self.brain.apply_research("2026-11-30", {by: {"ok": True, "new_strategy": (name, "Rule text."), "add": [],
+                                                      "remove": [], "retire": []}}, [], ["EURUSD"], 4, 2)
+
+    def test_probation_needs_many_episodes(self):
+        self._new("asia_fade")
+        self.run_rounds(8, lambda i: {"claude": ans("BUY", strategies=["asia_fade"])}, move="down")
+        self.assertEqual(self.brain.strategy_table()["asia_fade"]["status"], "probation")   # 8 is not enough
+        self.run_rounds(32, lambda i: {"claude": ans("BUY", strategies=["asia_fade"])}, move="down", sym="GBPJPY")
+        self.assertEqual(self.brain.strategy_table()["asia_fade"]["status"], "retired")
+
+    def test_probation_promoted_on_clear_edge(self):
+        self._new("asia_fade")
+        self.run_rounds(40, lambda i: {"claude": ans("BUY", strategies=["asia_fade"])}, move="up")
+        self.assertEqual(self.brain.strategy_table()["asia_fade"]["status"], "active")
+
+    def test_probation_slots_capped(self):
+        for i, n in enumerate(["aaa_one", "bbb_two", "ccc_three", "ddd_four"]):
+            self._new(n)
+        t = self.brain.strategy_table()
+        self.assertEqual(sum(s["status"] == "probation" for s in t.values()), 3)
+        self.assertNotIn("ddd_four", t)
+
+    def test_cusum_retires_a_bleeding_active_strategy(self):
+        self.run_rounds(40, lambda i: {"claude": ans("BUY", strategies=["news_momentum"])}, move="down")
+        t = self.brain.strategy_table()["news_momentum"]
+        self.assertEqual(t["status"], "retired")
+
+
+class TestPrompts(BrainCase):
+    def test_prompt_is_independent(self):
+        self.run_rounds(3, lambda i: {"chatgpt": ans("BUY"), "claude": ans("SELL"), "gemini": ans("HOLD")})
+        ctx = self.brain.learning_context("claude", "EURUSD", lessons="my note")
+        for banned in ("SCOREBOARD", "chatgpt", "gemini", "PASSIVE", "DROUGHT", "confidence/200", "BRIEF", "points"):
+            self.assertNotIn(banned, ctx)
+        self.assertIn("trend_pullback", ctx)
+        self.assertIn("my note", ctx)
+        extra = self.brain.output_extra(req("r"))
+        self.assertIn("P_UP", extra)
+        self.assertIn("0.0015", extra)                      # concrete distance: 1.5 x ATR 0.0010
+        self.assertNotIn("confidence/200", extra)
 
 
 class TestParsing(unittest.TestCase):
+    def test_parse_probs(self):
+        self.assertEqual(parse_probs("P_UP: 50\nP_DOWN: 30\nP_NEITHER: 20"), {"up": 0.5, "down": 0.3, "neither": 0.2})
+        self.assertEqual(parse_probs("P_UP: 0.2 P_DOWN: 0.2 P_NEITHER: 0.6"), {"up": 0.2, "down": 0.2, "neither": 0.6})
+        self.assertEqual(parse_probs("**P_UP:** 60%\nP_DOWN: 20%"), {"up": 0.6, "down": 0.2, "neither": 0.2})
+        self.assertEqual(parse_probs("P_UP: 40\nP_DOWN: 40\nP_NEITHER: 40")["up"], 0.3333)   # renormalised
+        self.assertIsNone(parse_probs("DECISION: HOLD"))
+
+    def test_parse_lean_and_urls(self):
+        self.assertEqual(parse_lean("DECISION: HOLD\nLEAN: **sell**"), "SELL")
+        self.assertEqual(parse_lean("DECISION: HOLD"), "NONE")
+        self.assertEqual(extract_urls("see https://www.reuters.com/a/b. and (https://x.io/c), https://x.io/c"),
+                         ["https://www.reuters.com/a/b", "https://x.io/c"])
+
     def test_parse_research(self):
         text = """Lots of research...
 MARKET_SUMMARY: USD softer after weak data.
 Gold bid on lower yields.
-BIAS: EURUSD=BULLISH
+BIAS: EURUSD=BULLISH P_UP=62
 BIAS: XAUUSD=BULLISH
 WATCHLIST_ADD: XAUUSD, GBPJPY
 WATCHLIST_REMOVE: NONE
@@ -283,6 +410,7 @@ Sources:
         r = parse_research(text)
         self.assertTrue(r["ok"])
         self.assertEqual(r["bias"], {"EURUSD": "BULLISH", "XAUUSD": "BULLISH"})
+        self.assertEqual(r["p_up"], {"EURUSD": 0.62})
         self.assertEqual(r["add"], ["XAUUSD", "GBPJPY"])
         self.assertEqual(r["remove"], [])
         self.assertEqual(r["new_strategy"][0], "yield_spread")
@@ -290,6 +418,18 @@ Sources:
         self.assertEqual(len(r["lessons"]), 2)
         self.assertIn("Gold bid", r["summary"])
         self.assertFalse(parse_research("no block here")["ok"])
+
+
+class TestWatchlist(BrainCase):
+    def test_watchlist_needs_two_votes(self):
+        avail = ["EURUSD.m", "XAUUSD.m", "GBPJPY.m", "USDJPY.m"]
+        res = {"chatgpt": {"ok": True, "add": ["XAUUSD", "GBPJPY"], "remove": ["EURUSD"], "retire": []},
+               "claude": {"ok": True, "add": ["XAUUSD"], "remove": [], "retire": []},
+               "gemini": {"ok": True, "add": ["USDJPY"], "remove": [], "retire": []}}
+        log = self.brain.apply_research("2026-11-30", res, avail, ["EURUSD.m"], 4, 2)
+        self.assertEqual(self.brain.stats()["watchlist"], ["EURUSD.m", "XAUUSD.m"])
+        self.assertEqual(log["removed"], [])
+        self.assertEqual(self.brain.stats()["last_research"], "2026-11-30")
 
 
 if __name__ == "__main__":

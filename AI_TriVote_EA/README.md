@@ -3,16 +3,18 @@
 On every new 15-minute bar, for **each symbol in the watchlist** (forex & metals), the EA:
 1. Takes screenshots of the **M15, H1, H4 and D1** charts
 2. Collects **open positions, pending orders, recent closed trades** and **economic-calendar news**
-3. Hands everything to `ai_bridge.py`, which asks **ChatGPT, Claude and Gemini** at the same time through their **official command-line tools**, each in a fresh conversation **with internet access**:
+3. Hands everything to `ai_bridge.py`, which asks **ChatGPT, Claude and Gemini** at the same time through their **official command-line tools**, each in a fresh conversation **with internet access limited to an allowlist** of official sources and major news wires:
    - **Codex CLI** for ChatGPT
    - **Claude Code** for Claude
    - **Gemini CLI** for Gemini
 
    They're logged in with your normal accounts, so no API keys.
-4. Each AI answers BUY / SELL / HOLD with confidence, SL, TP and **which strategies** it used. It can stack up to 3.
-5. The bridge decides by a **points-weighted vote**: at least 2 active AIs must agree. The EA trades with a risk multiplier that depends on points.
+4. Each AI answers BUY / SELL / HOLD with SL, TP, **which strategies** it used (up to 3), and a **probability forecast** (P_UP / P_DOWN / P_NEITHER).
+5. The bridge decides by an **equal-weight 2-of-3 vote**. The EA sizes every trade at a **fixed % risk** and enforces **hard risk limits in code** (see [Risk limits](#risk-limits-enforced-by-the-ea)).
 
-Every AI call is then **graded against real prices**. Points change each AI's vote weight, poor performers get benched, and strategies are promoted or retired by their points. Once a day the AIs do **deep web research** and review all past trades. They then **vote to add or remove symbols** and to propose or retire strategies. See [Points & self-learning](#points--self-learning-system).
+Every AI call is then **graded against real prices, after costs**, and compared with **null baselines** (random entries, a simple trend rule, never trading). Strategies are promoted or retired only on a long, statistically clear record. Once a day the AIs do **web research**. They then **vote to add or remove symbols** and to propose or retire strategies. See [Scoring & self-learning](#scoring--self-learning-v3).
+
+> **Honest expectation.** No rigorous study so far shows that LLMs have a durable trading edge in FX or gold (see `reports/Improving AI TriVote trading system.md`). Treat TriVote as a live experiment: small fixed risk, hard limits, and a scoreboard that can tell skill from luck.
 
 ```
 MT5 EA ──writes──▶ MQL5/Files/AIBridge/<request>/  + market/ (prices) + context/ (deals, calendar, symbols)
@@ -189,91 +191,111 @@ If either route breaks after an MT5 update, the reliable fix is a small x86 VPS.
 
 ---
 
-## Points & self-learning system
+## Scoring & self-learning (v3)
 
-### How an AI earns or loses points
+v3 follows the P0/P1 recommendations in `reports/Improving AI TriVote trading system.md`. The old rules rewarded stated confidence, punished HOLD, counted the same price move many times and sized trades on noise; they are gone. Old ledgers are **re-scored automatically** under the new rules, because every score is recomputed by replaying the ledger.
+
+### How a call is graded
 Points are calculated **only by the bridge, from the real prices the EA exports**. Nothing an AI writes can change them.
 
-| AI call | Graded how | Points |
+| What | Graded how | Score |
 |---|---|---|
-| **BUY / SELL** | Virtual trade from the bid/ask at the moment of the call, with that AI's SL/TP, on the next 16 M15 bars (4 h), spread included | `R × (0.5 + confidence/200)`: +2R at 80% confidence = +1.8, a stop-out = -0.9 |
-| **HOLD** | Did a clean 1.5 ATR move happen that it should have taken? Plus its **LEAN**, graded as a ¼-size virtual trade | missed move **-0.15 to -0.80** (adjusts itself, see below), choppy market **+0.05**, ± lean |
-| No valid answer | — | **-0.20** |
-| Daily **BIAS** call (research) | Price at research time vs the close of that day's D1 candle | right **+0.30**, wrong **-0.30** (NEUTRAL ±0.10) |
+| **BUY / SELL** | Virtual trade from the bid/ask at the moment of the call, with that AI's SL/TP, over the next 16 M15 bars (4 h, the EA closes live trades at the same horizon), spread included | **net R** = R − commission − a small hurdle (τ = 0.04R). Confidence does **not** change the score. |
+| **HOLD** | — | **0**. Staying out is neither punished nor rewarded. |
+| **Probability forecast** (every call, HOLD included) | P_UP / P_DOWN / P_NEITHER that the bid touches +1.5 ATR or −1.5 ATR first, or neither, within 16 bars | Multi-class **Brier score** relative to 1/3-1/3-1/3 (a proper scoring rule: honesty is the best strategy). A **separate stream**: it never changes votes or size. |
+| **Daily bias** (research) | P_UP that today's D1 candle closes above the price at research time | 0.3 × (1 − 4(p − y)²): 50/50 scores 0, confident misses cost most. Separate stream. |
+| No valid answer (timeout, quota) | — | **Abstention**, tracked as the AI's error rate. Not points. |
+
+Commission defaults to 0.05 × ATR(M15) per round trip. Set your broker's real cost per symbol in `learning.commission_price` (price units, e.g. `{"EURUSD": 0.00008}`).
+
+### Counting honestly: episodes, not calls
+A call every 15 minutes over a 4-hour horizon means consecutive calls share most of the same price path. The bridge merges them into **episodes**: same AI, same direction, same cluster, while an earlier call of that episode is still running. **All USD legs count as one cluster** (long EURUSD, long GBPUSD, long XAUUSD and short USDJPY are one short-dollar bet). Every statistic below is per episode, and each strategy is credited **once per episode**, not once per AI.
+
+Rough guide: with sd(R) ≈ 1.2, an edge of +0.2R needs about 100 independent episodes to show, and +0.1R about 400. That takes months at this cadence.
+
+### Votes, benching, size
+- **Equal weights.** Every active AI's vote counts the same. A shrinkage weight is computed **in shadow** (`--scores`) so it can be compared with equal weights before anyone switches it on (`learning.weighting`).
+- **Benching** needs at least 100 episodes **and** a 95% posterior probability that the AI's edge is below −0.05R. At least 2 AIs are always active. Benched AIs keep being graded.
+- **Size multiplier** from the bridge is **1.0 or less**, never more. It only falls below 1.0 when the strategies cited have a negative posterior edge (floor 0.5).
+- **Drought mode** (forcing trades after a no-trade streak) is **off** by default (`learning.drought_decisions = 0`); there is no evidence it helps.
+
+### Strategies
+- 8 seed strategies. AIs cite 1-3 per trade.
+- New strategies from research start on **probation** (max 3 probation slots at once).
+- **Promotion** needs ≥ 30 episodes, P(edge > 0) ≥ 0.9 under a skeptical prior N(0, 0.1²), and a Benjamini-Hochberg test across **every strategy ever tried** (the library is a multiple-testing engine).
+- **Retirement:** probation strategies at P(edge < 0) ≥ 0.9; active strategies by a CUSUM on episode R (h = 30), which rarely kills a genuinely positive strategy by bad luck. 2 of 3 AIs can also vote to retire one.
+
+### Baselines: is there any edge at all?
+On every request the bridge also records, and grades identically:
+- `_random`: a random BUY/SELL with the default SL/TP geometry
+- `_trend`: BUY if the last D1 close is above its 20-day average, else SELL
+- `_flat`: never trading (0 by definition)
+- `_ensemble`: the bridge's actual decision
+
+Until `_ensemble` beats `_random` and `_trend` after costs over several hundred episodes, the honest assumption is that the system has no edge.
+
+### The AIs are kept independent
+Trade prompts contain **no** scoreboard, rivals' results, PASSIVE flags, drought pressure, scoring formula or shared research brief. Three models that read the same consensus vote like one. Each AI sees the market data, the strategy names and, optionally, its **own** lessons from its daily review (`prompt.include_own_lessons`). The daily research prompt shows only the AI's own aggregate record. The shared brief is still written to `state/brief_latest.md`, for humans only.
+
+### Web access and private data
+- **No account data next to the web.** The trade prompt shows open positions without lot sizes or money (just "in profit / in loss") and past trades as WIN/LOSS only. Balance, equity, leverage and deal history are never sent while research has web access.
+- **Domain allowlist** (`web_access.allowed_domains`, default: central banks, statistics offices, major wires, calendars):
+  - **Claude:** enforced. WebFetch is only allowed for those domains (and their `www.`).
+  - **Gemini:** its `web_fetch` tool is switched off (search only), because it has no domain filter.
+  - **Codex:** an instruction only, because it has no domain filter. That's why cited URLs are logged.
+- **Provenance:** every answer's SHA-256 and every URL it cites go into the ledger. URLs outside the allowlist are logged as warnings.
+
+### The model that actually answered
+CLIs switch models silently (for example Gemini falling back from Pro to Flash). The bridge reads the real model from each CLI's own output and stores it on every call:
+- Claude and Gemini: from their JSON output
+- Codex: from its startup header
+
+`--scores` shows results **per model**.
 
 ### Why it can't be cheated
-- **The AIs have no write tools.** Codex runs in a read-only sandbox. Claude may only use Read, WebSearch and WebFetch. Gemini runs headless, where commands and file edits are blocked. They can read and browse, but can't touch any file.
-- **Calls are locked before the outcome exists.** A call is written to the ledger the moment it's made, and the entry price comes from the EA, not the AI.
-- **Grading is conservative:**
-  - only bars that closed *after* the call count; the bar still forming is ignored
-  - a bar that touches both SL and TP counts as a loss
-  - SELL trades pay the spread
-- **No gaming with silly levels.** A stop tighter than 0.5 ATR or wider than 3 ATR, or a target beyond 6 ATR, is replaced by the default 1.5 / 3 ATR. That stops anyone inflating R with a 1-pip stop.
-- **HOLD isn't free.** Always saying HOLD to avoid losses costs points whenever a clean move is missed.
-- **Text claims are ignored.** Only DECISION, CONFIDENCE, SL, TP and STRATEGIES are read. Something like "POINTS: +999" does nothing, and strategy names that aren't in the library earn nothing.
-- **A tamper-evident ledger.** `state/ledger.jsonl` is hash-chained, and every score is recalculated from it. If anyone edits a line, the bridge refuses to start (`python3 ai_bridge.py --verify`).
+- **The AIs have no write tools.** Codex runs in a read-only sandbox. Claude may only use Read, WebSearch and allowlisted WebFetch. Gemini runs headless, where commands and file edits are blocked.
+- **Calls are locked before the outcome exists.** Entry price comes from the EA, not the AI.
+- **Conservative grading:** only bars that closed after the call count; a bar touching both SL and TP counts as a loss; SELL pays the spread.
+- **No gaming with silly levels:** stops outside 0.5-3 ATR or targets beyond 6 ATR are replaced with 1.5 / 3 ATR.
+- **Text claims are ignored.** "POINTS: +999" does nothing; unknown strategy names earn nothing.
+- **Tamper-evident ledger:** `state/ledger.jsonl` is hash-chained; if anyone edits a line, the bridge refuses to start (`python3 ai_bridge.py --verify`).
 
-### No hiding in HOLD, no freezing
-Two failure modes are blocked: AIs that always pass to protect their points, and a system where they never agree, so nothing ever trades.
+### Daily research
+Every weekday at `research.time_utc` (default 06:30 UTC), each AI researches the market on its own and returns:
+- a market summary
+- a bias with P_UP per symbol
+- watchlist and strategy votes
+- up to 5 lessons for itself
 
-- **HOLD always costs something when markets move.** The bridge measures how often clean moves happen over the last 300 windows. It then sets the HOLD penalty so that an AI that always holds **loses about 0.15 points per call in any market**: quiet or trending, -0.15 per call either way.
-  Simulation:
-  - always HOLD: -0.15
-  - HOLD with a random lean: -0.15
-  - random BUY/SELL: about 0
-  - skilled calls: positive
-
-  Passing is the worst strategy, and the only way to gain points is to be right.
-- **LEAN is required with HOLD.** "HOLD, lean BUY" is graded as a quarter-size virtual trade. A wrong lean makes the HOLD worse, a right lean softens it, so every call carries some risk.
-- **PASSIVE flag.** An AI holding more than 85% of its last calls is marked PASSIVE in the scoreboard that every AI sees. Its points drop, its weight shrinks, and eventually it's benched.
-- **Drought mode (safe).** After 48 decisions in a row with no trade (e.g. 12 hours with 4 symbols), the bridge stops requiring 2 full BUY/SELL votes and trades at **half size** when all of these hold:
-  - one active AI calls BUY or SELL with **confidence ≥ 65** and has a decent record
-  - another active AI agrees, or HOLDs with a LEAN the same way
-  - **no** active AI votes or leans the other way
-
-  The EA's news, spread and SL/TP rules still apply. The first trade ends the drought.
-- Every AI is told the drought status in its prompt. `python3 ai_bridge.py --scores` shows the clean-move rate, the current HOLD penalty and the no-trade streak.
-
-### How it adapts
-- **Vote weights** come from each AI's average points over its last 40 graded calls, shrunk toward neutral while there's little evidence. Range 0.25-2.0.
-- **Benching:** after 20 or more graded calls, an AI averaging below -0.3 points per call is benched. Its votes are ignored, but it keeps getting asked and graded, so it can earn its way back. At least 2 AIs are always active.
-- **Risk multiplier:** the EA scales lots by the agreeing AIs' average weight and the track record of the strategies they used. Range 0.5-1.5, and the EA caps it with `InpMaxRiskMult`.
-- **Learning through the prompt:** every request includes:
-  - the scoreboard
-  - that AI's own last graded calls
-  - performance on the symbol
-  - the strategy library and best stacked combos
-  - today's research brief
-  - that AI's own lessons
-- **Strategies:** 8 starting strategies, such as trend pullback, breakout retest and liquidity sweep. AIs stack 1-3 per call.
-  - New strategies from research start on **probation**: after 8 trades they're promoted if they average more than +0.05R, or retired below -0.2R.
-  - An active strategy is retired if its last 20 trades average below -0.15R.
-  - 2 of the 3 AIs can also vote to retire one.
-
-### Daily deep research
-Every weekday at `research.time_utc` (default 06:30 UTC, before London opens), all three AIs get a long prompt and search the web. The prompt includes:
-- account info, the economic calendar and 30 days of closed trades
-- the scoreboard, their own last 20 graded calls and per-symbol performance
-- the strategy library, yesterday's brief and their own previous lessons
-
-Each AI returns:
-- a market summary and a bias per symbol
-- `WATCHLIST_ADD` / `WATCHLIST_REMOVE`
-- `STRATEGY_NEW` / `STRATEGY_RETIRE`
-- 5 lessons
-
-Then:
-- **Symbols are added or removed only if 2 of 3 AIs vote for it**, forex & metals only, from the broker's list, with at most `watchlist.max_symbols`.
-- The combined brief and each AI's lessons go into every request that day.
-- Everything is archived in `state/research/<date>/`.
+Symbols are added or removed only if **2 of 3 AIs** vote for it, forex & metals only, from the broker's list, with at most `watchlist.max_symbols`. Everything is archived in `state/research/<date>/`.
 
 Commands:
 ```bash
-python3 ai_bridge.py --scores        # scoreboard, strategy library, watchlist
+python3 ai_bridge.py --scores        # AI records, ensemble vs baselines, per-model results, strategies
 python3 ai_bridge.py --verify        # check the ledger hasn't been edited
 python3 ai_bridge.py --research-now  # run today's research immediately
 ```
 **Back up `bridge/state/`.** It holds all the learning. Deleting it starts everything from zero.
+
+## Risk limits (enforced by the EA)
+These sit in the MQL5 code, where orders are accepted, so no prompt or bridge bug can route around them. The inputs can only **tighten** them; values above the `HARD_*` caps at the top of the EA (or ≤ 0) fall back to the cap.
+
+| Limit | Default | What happens |
+|---|---|---|
+| Risk per trade | **0.5%** of equity (hard cap) | Every trade is sized so a stop-out loses at most this. Fixed-lot mode is capped by it too. Lots are **never rounded up** to the broker minimum. If the minimum lot would risk more, the trade is skipped. |
+| Silver | 0.5 × normal risk | XAG trades risk half (ESMA caps silver leverage lower than majors). |
+| Daily loss stop | −2% of the day's starting equity (open P/L included) | No new entries for the rest of the server day. |
+| Weekly loss stop | −5% of the week's starting equity | No new entries until next week. |
+| Drawdown | −5% from peak: half size. **−10%: halt** | The halt is permanent (paper mode) until you set `InpResetDDHalt=true` once. |
+| USD exposure | open risk on one USD side ≤ 1.5 × one trade's risk | A second same-side USD trade is shrunk to fit, or skipped. XAUUSD/XAGUSD count as USD legs. |
+| Total open risk | ≤ 2% of equity | Same shrink-or-skip rule. |
+| Friday | no entries from 18:00 UTC, **all EA positions closed from 20:00 UTC** | No weekend gaps. |
+| Time exit | 240 min | Positions close at the bridge's grading horizon, so the graded trade and the traded trade match. |
+| Bridge heartbeat | 180 s | The bridge writes `control/heartbeat.txt` every 15 s. If it goes stale, no new entries. **An old (v2) bridge writes no heartbeat, so the v3 EA won't open trades with it.** |
+| Price drift | 0.25 × ATR | Entry skipped if price moved more than this while the AIs were thinking. |
+| Spread | 0.15 × ATR(M15) | Tighter than before (0.25), because spread alone could cost 0.17R per trade. |
+
+The day/week starting equity, the peak and the halt flag are kept in MT5 global variables (`AI3_<magic>_*`), so restarting the EA doesn't reset them. Deposits and withdrawals move equity, so after one, reset with `InpResetDDHalt=true`. The current state is shown in the chart comment.
 
 ## EA inputs (main ones)
 | Input | Default | Meaning |
@@ -284,33 +306,42 @@ python3 ai_bridge.py --research-now  # run today's research immediately
 | `InpMaxSymbols` | 6 | Hard cap on symbols analysed per bar |
 | `InpTriggerTF` | M15 | Analyse the watchlist on each new bar of this timeframe |
 | `InpResponseTimeoutSec` | 600 | Gives up on a symbol's request after this many seconds |
-| `InpLots` / `InpUseRiskPercent` / `InpRiskPercent` | 0.01 / false / 1% | Position size |
-| `InpUseRiskMult` / `InpMaxRiskMult` | true / 1.5 | Scale lots by the bridge's points-based multiplier, never above this |
+| `InpUseRiskPercent` / `InpRiskPercent` | true / 0.5% | Fixed % risk per trade (hard cap 0.5%). `InpLots` is only used when risk-% is off, and is still capped. |
+| `InpUseRiskMult` / `InpMaxRiskMult` | true / 1.0 | Apply the bridge's multiplier, which can only reduce size (hard cap 1.0) |
 | `InpSL_ATR` / `InpTP_ATR` | 1.5 / 3.0 | Default SL/TP as a multiple of ATR (M15) |
-| `InpUseAISLTP` | true | Uses the bridge's weighted SL/TP from the agreeing AIs when it is valid |
+| `InpUseAISLTP` | true | Uses the bridge's SL/TP from the agreeing AIs when it is valid |
 | `InpMaxPositions` | 1 | Max open positions per symbol in the same direction |
 | `InpCloseOnOpposite` | true | Closes open positions when the decision flips |
-| `InpMaxSpreadATR` | 0.25 | Skip entries when spread > 0.25 × ATR. This works for both forex and gold. |
+| `InpMaxSpreadATR` | 0.15 | Skip entries when spread > 0.15 × ATR(M15) |
+| `InpMaxDriftATR` | 0.25 | Skip entries when price moved more than 0.25 × ATR since the request |
 | `InpNewsFilter` / `InpNewsBlockMinutes` | true / 30 | No new entries ±30 min around high-impact news |
+| Risk limits group | see [Risk limits](#risk-limits-enforced-by-the-ea) | `InpDailyLossPct`, `InpWeeklyLossPct`, `InpDDHalvePct`, `InpDDHaltPct`, `InpResetDDHalt`, `InpMaxUSDRiskMult`, `InpMaxTotalRiskPct`, `InpXAGRiskFactor`, `InpFridayFlat`, `InpFridayNoEntryUTC`, `InpFridayCloseUTC`, `InpMaxHoldMinutes`, `InpHeartbeatMaxSec` |
 | `InpChartTemplate` | "" | Template applied to the screenshot charts (e.g. one with EMAs/RSI) |
 
-The EA reuses its 4 helper charts for every symbol, switching symbols as it goes, so memory stays low on small VPSs. Each request folder in `MQL5/Files/AIBridge/` keeps the screenshots, the prompt, each AI's full answer (`answer_*.txt`) and the final `decision.txt`.
+The EA reuses its 4 helper charts for every symbol, switching symbols as it goes, so memory stays low on small VPSs. Each request folder in `MQL5/Files/AIBridge/` keeps the screenshots, the prompt, each AI's full answer (`answer_*.txt`, first line = the model that answered) and the final `decision.txt`.
 
 ## Bridge settings (`config.json`)
 | Key | Meaning |
 |---|---|
 | `bridge_dir` | `""` = auto-detect, or the full path to `.../MQL5/Files/AIBridge` |
 | `state_dir` | Points ledger and research archive (default `bridge/state`) |
+| `heartbeat_seconds` | How often the bridge writes `control/heartbeat.txt` (15) |
 | `web_access.trades` / `.research` | Internet for trade calls / daily research (both on) |
+| `web_access.allowed_domains` | Allowlist of web sources (default list in `ai_bridge.py`); `[]` = no allowlist |
+| `web_access.gemini_allow_fetch` | Let Gemini open pages, not just search (false: it can't be domain-limited) |
+| `prompt.include_own_lessons` | Give each AI its own lessons from its daily review (true) |
 | `research.time_utc` / `.weekdays_only` | When the daily research runs (06:30 UTC, Mon-Fri) |
+| `research.include_account_data` | Send balance and deal history to research. Ignored while research has web access. |
 | `watchlist.max_symbols` / `.votes_needed` | Watchlist size limit (4) and votes needed to change it (2) |
-| `learning.*` | Scoring settings: `horizon_bars`, `passivity_cost` (0.15), `lean_factor` (0.25), `passive_hold_rate` (0.85), `drought_decisions` (48), `drought_lead_conf` (65), `drought_risk_mult` (0.5), `bench_below`, `max_risk_mult` ... (see `learning.py`) |
+| `learning.*` | Scoring settings, see `DEFAULT_LEARNING` in `learning.py`. Main ones: `tau_r` (0.04), `commission_atr` (0.05), `commission_price` ({}), `prob_k_atr` (1.5), `weighting` ("equal"), `bench_min_episodes` (100), `promote_min_episodes` (30), `max_probation` (3), `cusum_h` (30), `drought_decisions` (0 = off). `max_risk_mult` is capped at 1.0 in code. |
 | `answer_timeout_seconds` | Max time per AI per request (420) |
-| `providers.<ai>.enabled` / `.model` / `.bin` / `.extra_args` | Per-AI settings. Claude defaults to `opus`; Codex and Gemini use their CLI default. |
+| `providers.<ai>.enabled` / `.model` / `.bin` / `.extra_args` | Per-AI settings. Claude defaults to `opus`; Codex and Gemini use their CLI default. Whatever is configured, the model that actually answered is logged. |
+
+**Upgrading from v2:** update **both** the EA and the bridge. The v3 EA needs the v3 bridge's heartbeat. Remove `max_risk_mult`, `lean_factor`, `passivity_cost` and the `drought_*` keys from your old `config.json`, or copy the new `config.example.json`. Leftover keys are ignored, except `max_risk_mult` (capped at 1.0) and `drought_decisions` (a non-zero value switches drought mode back on). The ledger needs no migration.
 
 ## Important warnings
-- **Usage limits:** every 15 minutes × each symbol = **96 requests a day per AI per symbol** (4 symbols = 384), each with 4 images and web search, plus the daily research. Codex and Claude Code use the **same limits as your ChatGPT / Claude plan**, and Gemini CLI has its own daily quota. If you hit limits, use fewer symbols, set `InpTriggerTF` to H1, or set `web_access.trades` to false (research keeps its web access).
-- **Internet:** the AIs can read web pages. A malicious page could try to trick an AI (prompt injection), but the AIs have no tool that can write files, place trades or change points. The worst case is a bad vote, which the 2-of-3 rule and the scoring are there to absorb.
+- **Usage limits:** every 15 minutes × each symbol = **96 requests a day per AI per symbol** (4 symbols = 384), each with 4 images and web search, plus the daily research. Codex and Claude Code use the **same limits as your ChatGPT / Claude plan**, and Gemini CLI has its own daily quota. If you hit limits, use fewer symbols, set `InpTriggerTF` to H1, or set `web_access.trades` to false (research keeps its web access). A quota error is now an abstention, not a penalty.
+- **Internet:** the AIs can read web pages. The bigger risk isn't hidden commands but **plausible fake news**: three AIs that find the same planted "BREAKING" story can produce a confident 3-of-3 wrong trade. The allowlist, the ban on account data in prompts, URL logging and the EA's hard limits are there to contain that. Check `ai_bridge.log` for "outside the allowlist" warnings.
 - **Keep the CLIs updated** (`sudo npm update -g @openai/codex @anthropic-ai/claude-code @google/gemini-cli`). If one AI always shows `ERROR`, run `python3 ai_bridge.py --test` and read `ai_bridge.log`. Usually it needs a new login or an update.
 - **Trading risk:** AI models are not reliable trading signals. Run it on a **demo account in dry-run mode** first. Nothing here is financial advice.
 - The EA needs a live or demo chart; it doesn't run in the Strategy Tester.

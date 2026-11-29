@@ -1,6 +1,8 @@
 //+------------------------------------------------------------------+
 //|                                              AI_TriVote_EA.mq5   |
-//|  v2: multi-symbol watchlist + self-learning bridge.               |
+//|  v3: multi-symbol watchlist + self-learning bridge + hard risk     |
+//|  limits in code (daily/weekly loss stops, drawdown halt, USD and   |
+//|  total exposure caps, Friday flat, time exit, bridge heartbeat).   |
 //|  For every symbol in the watchlist it sends M15/H1/H4/D1 charts,  |
 //|  positions, trade history and news to ChatGPT, Claude and Gemini  |
 //|  (official CLIs through ai_bridge.py - no API keys). The bridge   |
@@ -8,7 +10,7 @@
 //|  points, picks strategies and changes the watchlist by AI vote.   |
 //+------------------------------------------------------------------+
 #property copyright "AI TriVote EA"
-#property version   "2.00"
+#property version   "3.00"
 #property description "Self-learning majority-vote EA: ChatGPT + Claude + Gemini via their CLIs (no API keys)."
 
 #include <Trade\Trade.mqh>
@@ -35,19 +37,36 @@ input int             InpMaxSymbols         = 6;            // Hard cap on symbo
 input group "=== Trading ==="
 input bool            InpDryRun             = true;         // true = only log decisions, never trade (set false to go live)
 input double          InpLots               = 0.01;         // Fixed lot size
-input bool            InpUseRiskPercent     = false;        // Size by % risk instead of fixed lots
-input double          InpRiskPercent        = 1.0;          // % of balance risked per trade
+input bool            InpUseRiskPercent     = true;         // Size by % risk (fixed lots are still capped by the risk limit)
+input double          InpRiskPercent        = 0.5;          // % of equity risked per trade (hard cap 0.5)
 input int             InpATRPeriod          = 14;           // ATR period (M15) for default SL/TP
 input double          InpSL_ATR             = 1.5;          // Default SL = ATR x this
 input double          InpTP_ATR             = 3.0;          // Default TP = ATR x this
 input bool            InpUseAISLTP          = true;         // Use the bridge's SL/TP (from agreeing AIs) when valid
-input bool            InpUseRiskMult        = true;         // Scale lots by the bridge's risk multiplier (AI/strategy points)
-input double          InpMaxRiskMult        = 1.5;          // Never scale lots above this multiple
+input bool            InpUseRiskMult        = true;         // Apply the bridge's risk multiplier (it can only REDUCE size)
+input double          InpMaxRiskMult        = 1.0;          // Never scale lots above this multiple (hard cap 1.0)
 input int             InpMaxPositions       = 1;            // Max open positions per symbol (this EA)
 input bool            InpCloseOnOpposite    = true;         // Opposite decision -> close open positions
-input double          InpMaxSpreadATR       = 0.25;         // Skip entry if spread > this x ATR(M15) (0 = off)
+input double          InpMaxSpreadATR       = 0.15;         // Skip entry if spread > this x ATR(M15) (0 = off)
+input double          InpMaxDriftATR        = 0.25;         // Skip entry if price moved more than this x ATR(M15) since the request (0 = off)
 input ulong           InpMagic              = 20261129;     // Magic number
 input int             InpSlippagePoints     = 20;           // Max slippage (points)
+
+//--- Risk limits. Inputs can only TIGHTEN these: values above the HARD_* caps (or <= 0) use the cap.
+input group "=== Risk limits (enforced in code) ==="
+input double          InpDailyLossPct       = 2.0;          // No new entries once equity is this % below the day's start
+input double          InpWeeklyLossPct      = 5.0;          // No new entries once equity is this % below the week's start
+input double          InpDDHalvePct         = 5.0;          // Halve risk once equity is this % below its peak
+input double          InpDDHaltPct          = 10.0;         // Paper mode (no new trades) once equity is this % below its peak
+input bool            InpResetDDHalt        = false;        // Set true ONCE to clear a drawdown halt and reset the peak
+input double          InpMaxUSDRiskMult     = 1.5;          // Max open risk on one USD side, in units of one trade's risk
+input double          InpMaxTotalRiskPct    = 2.0;          // Max total open risk of this EA, % of equity
+input double          InpXAGRiskFactor      = 0.5;          // Silver trades risk this fraction of a normal trade (max 0.5)
+input bool            InpFridayFlat         = true;         // Flat by Friday evening, no entries into the weekend
+input int             InpFridayNoEntryUTC   = 18;           // Friday: no new entries from this hour (UTC)
+input int             InpFridayCloseUTC     = 20;           // Friday: close all EA positions from this hour (UTC)
+input int             InpMaxHoldMinutes     = 240;          // Close EA positions after this long = bridge grading horizon (0 = off)
+input int             InpHeartbeatMaxSec    = 180;          // No new entries if the bridge heartbeat is older than this (0 = off)
 
 //--- News
 input group "=== News (MT5 economic calendar) ==="
@@ -63,6 +82,17 @@ input int             InpHistoryDays        = 7;            // Closed trades in 
 input int             InpMaxHistoryTrades   = 10;           // Max closed trades in the prompt
 input int             InpExportBars         = 400;          // M15 bars exported per symbol (used to grade AI calls)
 input int             InpDealsExportDays    = 30;           // Closed deals exported for the daily research
+
+//--- Hard caps (edit here, deliberately not inputs)
+#define HARD_MAX_RISK_PCT   0.5
+#define HARD_MAX_RISK_MULT  1.0
+#define HARD_DAILY_LOSS     2.0
+#define HARD_WEEKLY_LOSS    5.0
+#define HARD_DD_HALVE       5.0
+#define HARD_DD_HALT        10.0
+#define HARD_USD_MULT       1.5
+#define HARD_TOTAL_RISK     2.0
+#define HARD_XAG_FACTOR     0.5
 
 //--- Globals
 CTrade           trade;
@@ -84,6 +114,17 @@ datetime         g_lastBar   = 0;
 datetime         g_initTime  = 0;
 bool             g_firstDone = false;
 string           g_lastMsg   = "";
+
+//--- risk state (persisted in terminal global variables, so a restart does not reset the stops)
+double           g_dayStartEq  = 0;
+double           g_weekStartEq = 0;
+double           g_peakEq      = 0;
+int              g_dayKey      = 0;
+int              g_weekKey     = 0;
+bool             g_ddHalt      = false;
+datetime         g_lastManage  = 0;
+double           g_reqBid      = 0;   // prices at request time (drift guard)
+double           g_reqAsk      = 0;
 
 //+------------------------------------------------------------------+
 int OnInit()
@@ -115,11 +156,20 @@ int OnInit()
      }
    ChartSetInteger(ChartID(), CHART_BRING_TO_TOP, true);
 
+   InitRiskState();
+   if(InpRiskPercent > HARD_MAX_RISK_PCT)
+      PrintFormat("InpRiskPercent %.2f is above the hard cap - using %.2f%%", InpRiskPercent, HARD_MAX_RISK_PCT);
+   PrintFormat("Risk limits: %.2f%%/trade, daily stop %.1f%%, weekly stop %.1f%%, half size at -%.1f%%, halt at -%.1f%%, "
+               "USD side %.1fx, total open %.1f%%, time exit %d min, Friday flat %s",
+               UnitRiskPct(), Lim(InpDailyLossPct, HARD_DAILY_LOSS), Lim(InpWeeklyLossPct, HARD_WEEKLY_LOSS),
+               Lim(InpDDHalvePct, HARD_DD_HALVE), Lim(InpDDHaltPct, HARD_DD_HALT), Lim(InpMaxUSDRiskMult, HARD_USD_MULT),
+               Lim(InpMaxTotalRiskPct, HARD_TOTAL_RISK), InpMaxHoldMinutes, InpFridayFlat ? "on" : "off");
+
    g_initTime  = TimeLocal();
    g_lastBar   = iTime(_Symbol, InpTriggerTF, 0);
    g_firstDone = !InpAnalyseOnStart;
    EventSetTimer(1);
-   PrintFormat("AI_TriVote_EA v2 started. Bridge folder: MQL5\\Files\\%s", InpBridgeFolder);
+   PrintFormat("AI_TriVote_EA v3 started. Bridge folder: MQL5\\Files\\%s", InpBridgeFolder);
    return(INIT_SUCCEEDED);
   }
 
@@ -139,6 +189,7 @@ void OnTick() { }
 //+------------------------------------------------------------------+
 void OnTimer()
   {
+   ManageRisk();
    if(TimeLocal() - g_initTime < 8)
       return;
 
@@ -517,13 +568,15 @@ bool WriteRequest(string sym)
    ExportMarket(sym);
 
    int dg = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   g_reqBid = SymbolInfoDouble(sym, SYMBOL_BID);
+   g_reqAsk = SymbolInfoDouble(sym, SYMBOL_ASK);
    string meta = "id=" + g_reqId + "\n" +
                  "symbol=" + sym + "\n" +
                  "market_key=" + key + "\n" +
                  "created_unix=" + IntegerToString((long)TimeGMT()) + "\n" +
                  "server_time=" + IntegerToString((long)TimeCurrent()) + "\n" +
-                 "bid=" + DoubleToString(SymbolInfoDouble(sym, SYMBOL_BID), dg) + "\n" +
-                 "ask=" + DoubleToString(SymbolInfoDouble(sym, SYMBOL_ASK), dg) + "\n" +
+                 "bid=" + DoubleToString(g_reqBid, dg) + "\n" +
+                 "ask=" + DoubleToString(g_reqAsk, dg) + "\n" +
                  "point=" + DoubleToString(SymbolInfoDouble(sym, SYMBOL_POINT), 10) + "\n" +
                  "digits=" + IntegerToString(dg) + "\n" +
                  "atr=" + DoubleToString(CalcATR(sym, PERIOD_M15, InpATRPeriod), dg + 1) + "\n" +
@@ -609,12 +662,12 @@ string PositionsText(string sym)
       if(tk == 0 || PositionGetString(POSITION_SYMBOL) != sym)
          continue;
       string dir = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? "BUY" : "SELL";
-      s += StringFormat("  #%I64u %s %.2f lots @ %s  SL %s  TP %s  profit %.2f %s  opened %s%s\n",
-                        tk, dir, PositionGetDouble(POSITION_VOLUME),
+      s += StringFormat("  #%I64u %s @ %s  SL %s  TP %s  %s  opened %s%s\n",
+                        tk, dir,
                         DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN), dg),
                         DoubleToString(PositionGetDouble(POSITION_SL), dg),
                         DoubleToString(PositionGetDouble(POSITION_TP), dg),
-                        PositionGetDouble(POSITION_PROFIT), AccountInfoString(ACCOUNT_CURRENCY),
+                        (PositionGetDouble(POSITION_PROFIT) >= 0) ? "in profit" : "in loss",
                         TimeToString((datetime)PositionGetInteger(POSITION_TIME), TIME_DATE | TIME_MINUTES),
                         ((ulong)PositionGetInteger(POSITION_MAGIC) == InpMagic) ? "  [this EA]" : "  [manual/other]");
      }
@@ -647,7 +700,6 @@ string HistoryText(string sym)
    int dg = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
    string s = "";
    int    count = 0, wins = 0;
-   double total = 0;
    for(int i = HistoryDealsTotal() - 1; i >= 0 && count < InpMaxHistoryTrades; i--)
      {
       ulong tk = HistoryDealGetTicket(i);
@@ -658,18 +710,17 @@ string HistoryText(string sym)
          continue;
       string dir = (HistoryDealGetInteger(tk, DEAL_TYPE) == DEAL_TYPE_SELL) ? "BUY" : "SELL";
       double pnl = HistoryDealGetDouble(tk, DEAL_PROFIT) + HistoryDealGetDouble(tk, DEAL_SWAP) + HistoryDealGetDouble(tk, DEAL_COMMISSION);
-      total += pnl;
       if(pnl > 0) wins++;
       count++;
-      s += StringFormat("  %s  %s %.2f lots closed @ %s  result %.2f%s\n",
+      s += StringFormat("  %s  %s closed @ %s  %s%s\n",
                         TimeToString((datetime)HistoryDealGetInteger(tk, DEAL_TIME), TIME_DATE | TIME_MINUTES),
-                        dir, HistoryDealGetDouble(tk, DEAL_VOLUME),
-                        DoubleToString(HistoryDealGetDouble(tk, DEAL_PRICE), dg), pnl,
+                        dir, DoubleToString(HistoryDealGetDouble(tk, DEAL_PRICE), dg),
+                        (pnl > 0) ? "WIN" : ((pnl < 0) ? "LOSS" : "FLAT"),
                         ((ulong)HistoryDealGetInteger(tk, DEAL_MAGIC) == InpMagic) ? " [this EA]" : "");
      }
    if(count == 0)
       return "  none\n";
-   s += StringFormat("  Summary: %d trades, %d wins, net %.2f %s\n", count, wins, total, AccountInfoString(ACCOUNT_CURRENCY));
+   s += StringFormat("  Summary: %d trades, %d wins\n", count, wins);
    return s;
   }
 
@@ -828,6 +879,12 @@ void ExecuteDecision(string sym, int dir, double aiSL, double aiTP, double mult)
       PrintFormat("%s: already holding max positions in this direction - keeping them.", sym);
       return;
      }
+   string block = EntryBlockReason();
+   if(block != "")
+     {
+      PrintFormat("%s: entry skipped - %s", sym, block);
+      return;
+     }
    if(InpNewsFilter && HighImpactNewsNear(sym))
      {
       PrintFormat("%s: entry skipped - high-impact news window.", sym);
@@ -848,6 +905,13 @@ void ExecuteDecision(string sym, int dir, double aiSL, double aiTP, double mult)
      }
 
    double price = (dir > 0) ? SymbolInfoDouble(sym, SYMBOL_ASK) : SymbolInfoDouble(sym, SYMBOL_BID);
+   double reqPx = (dir > 0) ? g_reqAsk : g_reqBid;
+   if(InpMaxDriftATR > 0 && reqPx > 0 && MathAbs(price - reqPx) > atr * InpMaxDriftATR)
+     {
+      PrintFormat("%s: entry skipped - price moved %s since the request (> %.2f x ATR)", sym,
+                  DoubleToString(MathAbs(price - reqPx), dg), InpMaxDriftATR);
+      return;
+     }
    double minD  = (SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL) + SymbolInfoInteger(sym, SYMBOL_SPREAD) + 5) * point;
 
    double sl = (dir > 0) ? price - atr * InpSL_ATR : price + atr * InpSL_ATR;
@@ -866,14 +930,41 @@ void ExecuteDecision(string sym, int dir, double aiSL, double aiTP, double mult)
 
    double m = 1.0;
    if(InpUseRiskMult && mult > 0)
-      m = MathMax(0.1, MathMin(mult, InpMaxRiskMult));
-   double lots = CalcLots(sym, MathAbs(price - sl), m);
+      m = MathMax(0.1, MathMin(mult, MathMin(InpMaxRiskMult, HARD_MAX_RISK_MULT)));
+
+   //--- risk budget: fixed % per trade, reduced for silver / drawdown / multiplier, capped by open exposure
+   double eq      = AccountInfoDouble(ACCOUNT_EQUITY);
+   double unitPct = UnitRiskPct();
+   double riskPct = unitPct * m;
+   if(IsSilver(sym))
+      riskPct *= MathMax(0.0, MathMin(InpXAGRiskFactor, HARD_XAG_FACTOR));
+   if(DrawdownPct() >= Lim(InpDDHalvePct, HARD_DD_HALVE))
+      riskPct *= 0.5;
+   double usdRisk = 0, totRisk = 0;
+   int    usdSide = USDDir(sym, dir);
+   OpenRisk(usdSide, usdRisk, totRisk);
+   double room = eq * Lim(InpMaxTotalRiskPct, HARD_TOTAL_RISK) / 100.0 - totRisk;
+   if(usdSide != 0)
+      room = MathMin(room, eq * unitPct / 100.0 * Lim(InpMaxUSDRiskMult, HARD_USD_MULT) - usdRisk);
+   double allowed = MathMin(eq * riskPct / 100.0, room);
+   if(allowed <= 0)
+     {
+      PrintFormat("%s: entry skipped - exposure cap reached (open risk %.2f, same USD side %.2f, equity %.2f)",
+                  sym, totRisk, usdRisk, eq);
+      return;
+     }
+   double lots = CalcLots(sym, MathAbs(price - sl), allowed);
+   if(lots <= 0)
+     {
+      PrintFormat("%s: entry skipped - the minimum lot would risk more than the allowed %.2f", sym, allowed);
+      return;
+     }
    string cmt  = "AI3 " + (dir > 0 ? "BUY" : "SELL");
 
    if(InpDryRun)
      {
-      PrintFormat("[DRY RUN] %s %s %.2f lots @ %s SL %s TP %s (risk x%.2f)", sym, cmt, lots,
-                  DoubleToString(price, dg), DoubleToString(sl, dg), DoubleToString(tp, dg), m);
+      PrintFormat("[DRY RUN] %s %s %.2f lots @ %s SL %s TP %s (risk %.2f = x%.2f)", sym, cmt, lots,
+                  DoubleToString(price, dg), DoubleToString(sl, dg), DoubleToString(tp, dg), allowed, m);
       return;
      }
    bool ok = (dir > 0) ? trade.Buy(lots, sym, 0, sl, tp, cmt) : trade.Sell(lots, sym, 0, sl, tp, cmt);
@@ -883,25 +974,260 @@ void ExecuteDecision(string sym, int dir, double aiSL, double aiTP, double mult)
       PrintFormat("%s: order failed: %d %s", sym, trade.ResultRetcode(), trade.ResultRetcodeDescription());
   }
 
-double CalcLots(string sym, double slDist, double mult)
+//--- lots so that a stop-out loses at most riskMoney; 0 = cannot trade within the budget
+double CalcLots(string sym, double slDist, double riskMoney)
   {
-   double minL = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
-   double maxL = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
-   double step = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
-   double lots = InpLots;
-   if(InpUseRiskPercent && slDist > 0)
-     {
-      double tickVal  = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE);
-      double tickSize = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE);
-      double risk     = AccountInfoDouble(ACCOUNT_BALANCE) * InpRiskPercent / 100.0;
-      if(tickVal > 0 && tickSize > 0)
-         lots = risk / ((slDist / tickSize) * tickVal);
-     }
-   lots *= mult;
+   double minL   = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
+   double maxL   = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
+   double step   = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
+   double perLot = RiskPerLot(sym, slDist);
+   if(perLot <= 0 || riskMoney <= 0)
+      return 0;
+   double lots = riskMoney / perLot;
+   if(!InpUseRiskPercent)
+      lots = MathMin(InpLots, lots);
    if(step > 0)
-      lots = MathFloor(lots / step) * step;
-   lots = MathMax(minL, MathMin(maxL, lots));
-   return NormalizeDouble(lots, 2);
+      lots = MathFloor(lots / step + 1e-9) * step;
+   lots = MathMin(maxL, lots);
+   if(lots < minL - 1e-9)
+      return 0;                                  // never round UP past the risk budget
+   int vd = (step > 0) ? (int)MathMax(0, MathCeil(-MathLog10(step) - 1e-9)) : 2;
+   return NormalizeDouble(lots, vd);
+  }
+
+//--- money lost per 1.0 lot if price moves dist against the position
+double RiskPerLot(string sym, double dist)
+  {
+   double tv = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE_LOSS);
+   if(tv <= 0)
+      tv = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE);
+   double ts = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE);
+   if(tv <= 0 || ts <= 0 || dist <= 0)
+      return 0;
+   return dist / ts * tv;
+  }
+
+//+------------------------------------------------------------------+
+//| Risk limits (P0): enforced here, where orders are accepted        |
+//+------------------------------------------------------------------+
+double Lim(double v, double hardMax) { return (v <= 0 || v > hardMax) ? hardMax : v; }
+
+double UnitRiskPct() { return (InpRiskPercent > 0) ? MathMin(InpRiskPercent, HARD_MAX_RISK_PCT) : HARD_MAX_RISK_PCT; }
+
+string GVName(string k) { return "AI3_" + IntegerToString((long)InpMagic) + "_" + k; }
+
+double GVGet(string k, double def)
+  {
+   string n = GVName(k);
+   return GlobalVariableCheck(n) ? GlobalVariableGet(n) : def;
+  }
+
+void GVSet(string k, double v) { GlobalVariableSet(GVName(k), v); }
+
+int DayKey(datetime t) { return (int)((long)t / 86400); }
+
+int WeekKey(datetime t)
+  {
+   MqlDateTime s;
+   TimeToStruct(t, s);
+   return DayKey(t) - (s.day_of_week + 6) % 7;     // day number of that week's Monday
+  }
+
+void InitRiskState()
+  {
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   g_dayKey      = (int)GVGet("daykey", 0);
+   g_dayStartEq  = GVGet("daystart", eq);
+   g_weekKey     = (int)GVGet("weekkey", 0);
+   g_weekStartEq = GVGet("weekstart", eq);
+   g_peakEq      = GVGet("peak", eq);
+   g_ddHalt      = GVGet("ddhalt", 0) > 0.5;
+   if(InpResetDDHalt)
+     {
+      g_ddHalt = false;
+      g_peakEq = eq;
+      GVSet("ddhalt", 0);
+      GVSet("peak", eq);
+      PrintFormat("Drawdown halt cleared, equity peak reset to %.2f. Set InpResetDDHalt back to false.", eq);
+     }
+   UpdateRiskState();
+  }
+
+void UpdateRiskState()
+  {
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(eq <= 0)
+      return;
+   datetime now = TimeCurrent();
+   int dk = DayKey(now), wk = WeekKey(now);
+   if(dk != g_dayKey)
+     {
+      g_dayKey = dk;
+      g_dayStartEq = eq;
+      GVSet("daykey", dk);
+      GVSet("daystart", eq);
+     }
+   if(wk != g_weekKey)
+     {
+      g_weekKey = wk;
+      g_weekStartEq = eq;
+      GVSet("weekkey", wk);
+      GVSet("weekstart", eq);
+     }
+   if(eq > g_peakEq)
+     {
+      g_peakEq = eq;
+      GVSet("peak", eq);
+     }
+   double dd = DrawdownPct();
+   if(!g_ddHalt && dd >= Lim(InpDDHaltPct, HARD_DD_HALT))
+     {
+      g_ddHalt = true;
+      GVSet("ddhalt", 1);
+      PrintFormat("DRAWDOWN HALT: equity %.2f is %.1f%% below its peak %.2f. No new trades until InpResetDDHalt=true.",
+                  eq, dd, g_peakEq);
+     }
+  }
+
+double LossPct(double ref)
+  {
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   return (ref > 0) ? (ref - eq) / ref * 100.0 : 0;
+  }
+
+double DrawdownPct() { return LossPct(g_peakEq); }
+double DayLossPct()  { return LossPct(g_dayStartEq); }
+double WeekLossPct() { return LossPct(g_weekStartEq); }
+
+bool IsFridayNoEntryTime()
+  {
+   MqlDateTime g;
+   TimeToStruct(TimeGMT(), g);
+   return (g.day_of_week == 5 && g.hour >= InpFridayNoEntryUTC) || g.day_of_week == 6;
+  }
+
+bool IsFridayCloseTime()
+  {
+   MqlDateTime g;
+   TimeToStruct(TimeGMT(), g);
+   return (g.day_of_week == 5 && g.hour >= InpFridayCloseUTC) || g.day_of_week == 6;
+  }
+
+//--- seconds since the bridge last wrote control/heartbeat.txt ("unix=<UTC seconds>")
+int HeartbeatAge()
+  {
+   string txt = ReadText(InpBridgeFolder + "\\control\\heartbeat.txt");
+   int p = StringFind(txt, "unix=");
+   if(p < 0)
+      return 999999;
+   long t = StringToInteger(StringSubstr(txt, p + 5));
+   if(t <= 0)
+      return 999999;
+   return (int)((long)TimeGMT() - t);
+  }
+
+//--- "" = new entries allowed; otherwise the reason they are blocked
+string EntryBlockReason()
+  {
+   if(g_ddHalt)
+      return StringFormat("drawdown halt (%.1f%% below peak) - paper mode", DrawdownPct());
+   if(DayLossPct() >= Lim(InpDailyLossPct, HARD_DAILY_LOSS))
+      return StringFormat("daily loss stop (%.2f%% down today)", DayLossPct());
+   if(WeekLossPct() >= Lim(InpWeeklyLossPct, HARD_WEEKLY_LOSS))
+      return StringFormat("weekly loss stop (%.2f%% down this week)", WeekLossPct());
+   if(InpFridayFlat && IsFridayNoEntryTime())
+      return "Friday evening / weekend";
+   if(InpHeartbeatMaxSec > 0)
+     {
+      int age = HeartbeatAge();
+      if(age > InpHeartbeatMaxSec)
+         return (age >= 999999) ? "no bridge heartbeat (is the v3 ai_bridge.py running?)"
+                                : StringFormat("bridge heartbeat stale (%d s)", age);
+     }
+   return "";
+  }
+
+//--- +1 = the trade is long USD, -1 = short USD, 0 = no USD leg (XAUUSD buy = short USD)
+int USDDir(string sym, int dir)
+  {
+   if(SymbolInfoString(sym, SYMBOL_CURRENCY_BASE) == "USD")
+      return dir;
+   if(SymbolInfoString(sym, SYMBOL_CURRENCY_PROFIT) == "USD")
+      return -dir;
+   return 0;
+  }
+
+bool IsSilver(string sym)
+  {
+   return SymbolInfoString(sym, SYMBOL_CURRENCY_BASE) == "XAG" || StringFind(sym, "XAG") >= 0 ||
+          StringFind(sym, "SILVER") >= 0;
+  }
+
+//--- money at risk in this EA's open positions (to their stops), in total and on one USD side
+void OpenRisk(int usdSide, double &usdRisk, double &totRisk)
+  {
+   usdRisk = 0;
+   totRisk = 0;
+   double unit = AccountInfoDouble(ACCOUNT_EQUITY) * UnitRiskPct() / 100.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0 || (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         continue;
+      string ps  = PositionGetString(POSITION_SYMBOL);
+      int    pd  = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? 1 : -1;
+      double op  = PositionGetDouble(POSITION_PRICE_OPEN);
+      double psl = PositionGetDouble(POSITION_SL);
+      double r   = unit;                                       // no stop: count at least one full unit
+      if(psl > 0)
+         r = RiskPerLot(ps, MathMax(0.0, (pd > 0) ? op - psl : psl - op)) * PositionGetDouble(POSITION_VOLUME);
+      totRisk += r;
+      if(usdSide != 0 && USDDir(ps, pd) == usdSide)
+         usdRisk += r;
+     }
+  }
+
+//--- every 5 s: update equity marks; time exit at the grading horizon; Friday flat
+void ManageRisk()
+  {
+   if(TimeLocal() - g_lastManage < 5)
+      return;
+   g_lastManage = TimeLocal();
+   UpdateRiskState();
+   if(InpDryRun)
+      return;                                                  // dry run never trades
+   bool     friday = InpFridayFlat && IsFridayCloseTime();
+   datetime now    = TimeCurrent();
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0 || (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         continue;
+      string why = "";
+      if(friday)
+         why = "Friday flat";
+      else if(InpMaxHoldMinutes > 0 && now - (datetime)PositionGetInteger(POSITION_TIME) >= InpMaxHoldMinutes * 60)
+         why = "time exit at the grading horizon";
+      if(why == "")
+         continue;
+      string sym = PositionGetString(POSITION_SYMBOL);
+      if((long)now - SymbolInfoInteger(sym, SYMBOL_TIME) > 600)
+         continue;                                             // no recent quote: market closed, try later
+      trade.SetTypeFillingBySymbol(sym);
+      if(trade.PositionClose(tk))
+         PrintFormat("%s: closed #%I64u - %s", sym, tk, why);
+      else
+         PrintFormat("%s: close #%I64u (%s) failed: %d %s", sym, tk, why, trade.ResultRetcode(),
+                     trade.ResultRetcodeDescription());
+     }
+  }
+
+string RiskStatus()
+  {
+   string why = EntryBlockReason();
+   return StringFormat("Risk: today %+.2f%%  week %+.2f%%  from peak -%.1f%%%s  |  %s", -DayLossPct(), -WeekLossPct(),
+                       DrawdownPct(), (DrawdownPct() >= Lim(InpDDHalvePct, HARD_DD_HALVE)) ? " (half size)" : "",
+                       (why == "") ? "entries allowed" : "BLOCKED: " + why);
   }
 
 //--- ATR = simple average of true range (same as MT5's ATR), no indicator handles needed
@@ -950,7 +1276,7 @@ void ShowStatus(string msg)
    for(int i = 0; i < g_symCount; i++)
       wl += (i > 0 ? ", " : "") + g_syms[i];
    string board = ReadText(InpBridgeFolder + "\\control\\scoreboard.txt");
-   Comment("AI TriVote EA v2  |  ", (InpDryRun ? "DRY RUN" : "LIVE"), "\nWatchlist: ", wl, "\n", msg,
+   Comment("AI TriVote EA v3  |  ", (InpDryRun ? "DRY RUN" : "LIVE"), "\nWatchlist: ", wl, "\n", RiskStatus(), "\n", msg,
            "\nLast: ", g_lastMsg, "\n\n", board);
   }
 //+------------------------------------------------------------------+
