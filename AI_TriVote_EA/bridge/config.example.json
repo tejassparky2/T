@@ -1,0 +1,16 @@
+{
+  "bridge_dir": "C:\\Users\\Administrator\\AppData\\Roaming\\MetaQuotes\\Terminal\\YOUR_TERMINAL_ID\\MQL5\\Files\\AIBridge",
+  "browser_profile_dir": "C:\\AI_Bridge\\chrome_profile",
+  "browser_channel": "chrome",
+  "cdp_url": "",
+  "poll_seconds": 2,
+  "upload_wait_seconds": 6,
+  "answer_timeout_seconds": 300,
+  "answer_stable_seconds": 6,
+  "max_request_age_seconds": 900,
+  "providers": {
+    "chatgpt": { "enabled": true },
+    "claude":  { "enabled": true },
+    "gemini":  { "enabled": true }
+  }
+}
