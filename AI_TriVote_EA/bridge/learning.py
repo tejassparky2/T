@@ -1,16 +1,29 @@
 """
-Learning engine for the AI TriVote bridge.
+Learning engine for the AI TriVote bridge (v3 - evidence-based scoring).
 
-Everything here is computed by the bridge from REAL PRICE DATA exported by the EA.
-The AIs only ever send text; nothing they write can change a score:
+Everything is computed by the bridge from REAL PRICE DATA exported by the EA. The AIs only send
+text; nothing they write can change a score. Design follows the research report
+(reports/Improving AI TriVote trading system.md):
 
-  * every AI call is stored as a "prediction" in a hash-chained ledger (state/ledger.jsonl)
-    at the moment it is made - entry price comes from the EA's bid/ask, not from the AI;
-  * predictions are graded later against the actual M15 bars that came AFTER the call
-    (virtual trade with spread, SL hit first if a bar touches both = conservative);
-  * HOLD is not a free pass: missing a clean move costs points, sitting out chop earns a little;
-  * all scores, weights and strategy statuses are re-derived by replaying the ledger, so there is
-    no "score" field anyone could edit; a modified ledger fails the hash check and the bridge stops.
+  * Trades are scored on NET R (spread + commission) minus a small hurdle; HOLD scores 0.
+    No confidence multiplier (it was an improper score that rewarded overstating confidence).
+  * Every call also carries a 3-way probability forecast (up-first / down-first / neither) graded
+    with a strictly proper Brier score in a SEPARATE information stream. Daily bias calls are
+    probabilities graded with a proper Brier-type score in their own stream.
+  * Errors (CLI timeout / quota) are abstentions, tracked as reliability - not as bad forecasts.
+  * Overlapping same-direction calls are merged into EPISODES (one independent observation);
+    strategies are credited once per symbol-episode, not once per AI.
+  * Votes are EQUAL weight. Points-based weights are computed in SHADOW only (k=100 shrinkage).
+  * Benching, promotion and retirement use posterior probabilities under a skeptical prior,
+    minimum sample sizes and CUSUM drift detection - not short rolling windows.
+  * The lot multiplier can only REDUCE size (cap 1.0 by default).
+  * Null baselines (random direction, D1 trend rule) are graded identically, and a within-call
+    randomisation test reports whether an AI's direction choice beats chance.
+  * Grading starts at the time the answer arrived, on M1 bars when available, over the same
+    horizon the EA uses for its time exit.
+
+The hash-chained ledger (state/ledger.jsonl) is the single source of truth; every statistic is
+re-derived by replaying it, and a modified ledger stops the bridge.
 """
 
 from __future__ import annotations
@@ -18,59 +31,69 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import random
 import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 # --------------------------------------------------------------------------------------------
+# Strategy library. Status reflects the evidence review: unsupported ideas start on probation,
+# news_momentum is retired (price discovery after scheduled news finishes in minutes).
 SEED_STRATEGIES = {
-    "trend_pullback": "Trade in the D1/H4 trend direction after a pullback to H1 support/resistance or the "
-                      "20/50 EMA; enter on an M15 rejection candle.",
-    "breakout_retest": "Break of a clear H1/H4 range or key level; enter on the M15 retest of the broken level.",
-    "range_reversion": "In a sideways H4 market, fade the range edges at strong support/resistance after a "
-                       "reversal candle.",
-    "session_breakout": "London / New York open breakout of the Asian-session range in the direction of the "
-                        "higher-timeframe bias.",
-    "liquidity_sweep": "Price sweeps a prior high/low (stop hunt) and closes back inside; trade the reversal "
-                       "(ICT/SMC style).",
-    "momentum_divergence": "Momentum divergence (e.g. RSI vs price on H1) at an extreme / key level; trade the "
-                           "reversal.",
-    "fundamental_bias": "Trade the dominant macro driver (rates, central-bank tone, risk sentiment, data "
-                        "surprises) when the chart confirms it.",
-    "news_momentum": "After a high-impact release, trade continuation once the first M15 candle closes beyond "
-                     "the pre-news range.",
+    "trend_pullback": ("active", "Trade in the D1/H4 trend direction after a pullback to H1 support/resistance or the "
+                                 "20/50 SMA; enter on an M15 rejection candle."),
+    "breakout_retest": ("active", "Break of a clear H1/H4 range or round-number level; enter on the retest of the "
+                                  "broken level (stops cluster beyond round numbers)."),
+    "fundamental_bias": ("active", "Trade the dominant macro driver (rates, central-bank tone, risk sentiment, data "
+                                   "surprises) only when the chart confirms it."),
+    "range_reversion": ("probation", "In a sideways H4 market, fade the range edges at strong support/resistance after "
+                                     "a reversal candle."),
+    "momentum_divergence": ("probation", "Momentum divergence (e.g. RSI vs price on H1) at an extreme / key level; "
+                                         "trade the reversal."),
+    "session_breakout": ("probation", "London / New York open breakout of the Asian-session range in the direction "
+                                      "of the higher-timeframe bias."),
+    "liquidity_sweep": ("probation", "Price sweeps a prior high/low and closes back inside; trade the reversal "
+                                     "(ICT/SMC style - no published evidence)."),
+    "news_momentum": ("retired", "After a high-impact release, trade continuation of the first move (retired: the "
+                                 "move completes within minutes, faster than this system can act)."),
 }
 
 DEFAULT_LEARNING = {
-    "horizon_bars": 16,          # M15 bars a virtual trade may run (16 = 4 hours)
-    "min_votes": 2,              # active AIs that must agree
-    "weight_window": 40,         # recent graded calls used for weights
-    "weight_min": 0.25,
-    "weight_max": 2.0,
-    "weight_prior": 10,          # evidence needed before weights move much
-    "bench_after": 20,           # graded calls before an AI can be benched
-    "bench_below": -0.30,        # benched if recent average points per call is below this
-    "hold_penalty": 0.30,        # starting HOLD penalty (missed clean move) until the market rate is known
-    "hold_bonus": 0.05,          # HOLD in chop
-    "passivity_cost": 0.15,      # auto-tune the HOLD penalty so "always HOLD" costs ~this per call
-    "hold_penalty_min": 0.15,
-    "hold_penalty_max": 0.80,
-    "clean_window": 300,         # recent market windows used to measure how often clean moves happen
-    "lean_factor": 0.25,         # HOLD + LEAN is graded as a quarter-size virtual trade
-    "passive_hold_rate": 0.85,   # flagged PASSIVE when holding more than this share of recent calls
-    "drought_decisions": 48,     # consecutive no-trade decisions before drought mode
-    "drought_lead_conf": 65,     # drought mode: the leading AI needs at least this confidence
-    "drought_risk_mult": 0.5,    # drought mode trades at half size
-    "error_penalty": 0.20,       # no valid answer
-    "max_risk_mult": 1.5,        # cap on the lot multiplier sent to the EA
-    "max_strategies": 14,        # active + probation
-    "probation_trades": 8,
-    "retire_window": 20,
-    "bias_points": 0.30,         # daily research bias call right / wrong
+    "horizon_minutes": 240,      # fallback; normally taken from the EA (max_hold_minutes)
+    "min_votes": 2,
+    "hurdle_r": 0.03,            # a trade must beat HOLD (0) by this much
+    "prob_k_atr": 1.0,           # 3-way forecast: +/- k x ATR(M15) first-touch within the horizon
+    "prior_sd": 0.10,            # skeptical prior on the per-episode edge (R)
+    "sd_floor": 0.5,             # minimum sd(R) used in posteriors
+    "shadow_shrink_k": 100,      # shadow weights: 1 + sum(R)/(n + k)
+    "bench_min_n": 100,          # episodes before an AI can be benched
+    "bench_edge": -0.05,
+    "bench_prob": 0.95,          # bench if P(edge < bench_edge) >= this
+    "promote_min_n": 30,         # episodes before a probation strategy can be promoted / retired
+    "promote_prob": 0.90,
+    "retire_prob": 0.90,
+    "cusum_h_sd": 25,            # retire an active strategy when CUSUM of losses exceeds 25 x sd(R)
+    "max_probation": 3,
+    "max_strategies": 14,
+    "max_risk_mult": 1.0,        # downward-only by default
+    "bias_points": 0.30,
+    "web_penalty_mult": 0.5,     # size multiplier when a vote relies on non-allowlisted sources
+    "news_flip_mult": 0.75,      # size multiplier when all agreeing AIs flip from no-trade citing web sources
+    "perm_draws": 2000,
 }
 
+DEFAULT_ALLOWLIST = [
+    "federalreserve.gov", "ecb.europa.eu", "bankofengland.co.uk", "boj.or.jp", "snb.ch", "rba.gov.au",
+    "bankofcanada.ca", "rbnz.govt.nz", "bls.gov", "bea.gov", "treasury.gov", "census.gov", "ons.gov.uk",
+    "ec.europa.eu", "destatis.de", "reuters.com", "apnews.com", "bloomberg.com", "ft.com", "wsj.com",
+    "cnbc.com", "marketwatch.com", "forexfactory.com", "investing.com", "fxstreet.com", "dailyfx.com",
+    "kitco.com", "lbma.org.uk", "cmegroup.com", "gold.org", "tradingeconomics.com",
+]
+
 STRAT_NAME_RE = re.compile(r"[^a-z0-9_]+")
+BASELINES = ("~random", "~trend")
 
 
 def clamp(x: float, lo: float, hi: float) -> float:
@@ -89,6 +112,40 @@ def norm_symbol(s: str) -> str:
 def file_key(sym: str) -> str:
     """Same rule as FileKey() in the EA."""
     return re.sub(r"[^A-Za-z0-9]", "_", sym)
+
+
+def domain_of(s: str) -> str:
+    s = s.strip().strip("<>()[]\"'.,;").lower()
+    if not s:
+        return ""
+    if "://" not in s:
+        s = "http://" + s
+    host = urlparse(s).hostname or ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def allowed_domain(d: str, allowlist: list[str]) -> bool:
+    return any(d == a or d.endswith("." + a) for a in allowlist)
+
+
+def norm_cdf(x: float) -> float:
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def posterior(samples: list[float], prior_sd: float, sd_floor: float = 0.5) -> tuple[float, float, int]:
+    """Normal-normal posterior of the mean edge with a zero-centred skeptical prior."""
+    n = len(samples)
+    if n == 0:
+        return 0.0, prior_sd, 0
+    m = sum(samples) / n
+    s = math.sqrt(sum((x - m) ** 2 for x in samples) / (n - 1)) if n > 1 else 1.2
+    s = max(s, sd_floor)
+    var = 1 / (1 / prior_sd ** 2 + n / s ** 2)
+    return var * (n * m / s ** 2), math.sqrt(var), n
+
+
+def prob_above(mu: float, sd: float, x: float = 0.0) -> float:
+    return 1 - norm_cdf((x - mu) / sd) if sd > 0 else float(mu > x)
 
 
 # --------------------------------------------------------------------------------------------
@@ -189,8 +246,7 @@ def simulate(direction: str, entry: float, sl: float, tp: float, bars: list[Bar]
             return "TP", abs(tp - entry) / risk
         if i + 1 >= horizon:
             exit_ = b.close if direction == "BUY" else b.close + spread
-            r = (exit_ - entry) / risk * (1 if direction == "BUY" else -1)
-            return "TIME", r
+            return "TIME", (exit_ - entry) / risk * (1 if direction == "BUY" else -1)
     return None
 
 
@@ -209,31 +265,48 @@ def normalize_levels(direction: str, entry: float, sl: float, tp: float, atr: fl
     return entry - sign * d_sl, entry + sign * d_tp
 
 
-def clean_move(entry: float, atr: float, spread: float, bars: list[Bar], horizon: int):
-    """Did a clean 1.5 ATR move (before a 1 ATR adverse move) happen in either direction?
-    True / False, or None while the window is still open."""
-    atr = atr or abs(entry) * 0.001
-    half = spread / 2
-    up = simulate("BUY", entry + half, entry - atr, entry + 1.5 * atr, bars, spread, horizon)
-    dn = simulate("SELL", entry - half, entry + atr, entry - 1.5 * atr, bars, spread, horizon)
-    if (up and up[0] == "TP") or (dn and dn[0] == "TP"):
-        return True
-    if up and dn:
-        return False
+def first_touch(mid: float, k: float, bars: list[Bar], horizon: int):
+    """3-way outcome: 'UP' if +k is touched before -k, 'DOWN' the reverse, 'NEITHER' otherwise
+    (also when one bar touches both). None while the window is still open."""
+    for i, b in enumerate(bars):
+        up, dn = b.high >= mid + k, b.low <= mid - k
+        if up and dn:
+            return "NEITHER"
+        if up:
+            return "UP"
+        if dn:
+            return "DOWN"
+        if i + 1 >= horizon:
+            return "NEITHER"
     return None
+
+
+def brier_skill(probs: dict, outcome: str) -> float:
+    """Uniform forecast scores 0; perfect forecast +0.667; confidently wrong down to -1.333."""
+    bs = sum((probs.get(c, 0.0) - (1.0 if c == outcome else 0.0)) ** 2 for c in ("UP", "DOWN", "NEITHER"))
+    return round(2 / 3 - bs, 4)
 
 
 # --------------------------------------------------------------------------------------------
 class Brain:
-    def __init__(self, state_dir: Path, ai_names: list[str], cfg: dict | None = None):
+    def __init__(self, state_dir: Path, ai_names: list[str], cfg: dict | None = None,
+                 allowlist: list[str] | None = None):
         self.state_dir = Path(state_dir)
         self.cfg = {**DEFAULT_LEARNING, **(cfg or {})}
         self.ais = list(ai_names)
+        self.allowlist = [a.lower() for a in (allowlist if allowlist is not None else DEFAULT_ALLOWLIST)]
         self.ledger = Ledger(self.state_dir / "ledger.jsonl")
         self._cache = None
         if not any(e["t"] == "strategy" for e in self.ledger.entries):
-            for name, desc in SEED_STRATEGIES.items():
-                self.ledger.append("strategy", name=name, action="add", status="active", desc=desc, by="seed")
+            for name, (status, desc) in SEED_STRATEGIES.items():
+                self._append("strategy", name=name, action="add", status=status, desc=desc, by="seed")
+        if not any(e["t"] == "migration" and e.get("name") == "evidence_v3" for e in self.ledger.entries):
+            table = self.strategy_table()
+            for name, (status, _) in SEED_STRATEGIES.items():
+                if table.get(name, {}).get("status") == "active" and status != "active":
+                    self._append("strategy", name=name, action="demote" if status == "probation" else "retire",
+                                 status=status, reason="research review: no supporting evidence")
+            self._append("migration", name="evidence_v3")
 
     def _append(self, kind, **data):
         self._cache = None
@@ -243,99 +316,131 @@ class Brain:
     def stats(self) -> dict:
         if self._cache is not None:
             return self._cache
-        ai = {a: {"pts": [], "trades": 0, "wins": 0, "total": 0.0, "calls": []} for a in self.ais}
+        def new_ai():
+            return {"episodes": {}, "ep_order": [], "alt": {}, "calls": [], "n_calls": 0, "n_hold": 0,
+                    "n_err": 0, "info": [], "bias": [], "models": {}}
+        ai: dict[str, dict] = {}
         strategies: dict[str, dict] = {}
-        combos: dict[str, list[float]] = {}
-        symbols: dict[str, dict[str, list[float]]] = {}
         preds: dict[str, dict] = {}
         biases: dict[str, dict] = {}
-        watchlist = None
-        last_research = ""
-        cleans: list[bool] = []
-        decisions: list[str] = []
+        decisions: dict[str, str] = {}
+        fills: dict[str, dict] = {}
+        watchlist, last_research, tried = None, "", 0
 
         for e in self.ledger.entries:
             t = e["t"]
             if t == "strategy":
-                s = strategies.setdefault(e["name"], {"samples": [], "since": e["ts"], "desc": "", "by": ""})
+                s = strategies.setdefault(e["name"], {"eps": {}, "ep_order": [], "since": e["ts"], "desc": "", "by": ""})
                 if e["action"] in ("add", "revive"):
-                    s.update(status=e.get("status", "probation"), desc=e.get("desc", s["desc"]),
-                             by=e.get("by", ""), since=e["ts"], samples=[])
+                    s.update(status=e.get("status", "probation"), desc=e.get("desc", s["desc"]), by=e.get("by", ""),
+                             since=e["ts"], eps={}, ep_order=[])
+                    if e.get("by") != "seed":
+                        tried += 1
                 else:
                     s["status"] = e.get("status", s.get("status"))
             elif t == "prediction":
                 preds[e["id"]] = dict(e)
+                a = ai.setdefault(e["ai"], new_ai())
+                a["n_calls"] += 1
+                if e.get("model"):
+                    a["models"][e["model"]] = a["models"].get(e["model"], 0) + 1
             elif t == "grade":
                 p = preds.get(e["id"])
                 if not p:
                     continue
                 p["graded"] = e
-                if e.get("clean") is not None:
-                    cleans.append(bool(e["clean"]))
-                name = p["ai"]
-                a = ai.setdefault(name, {"pts": [], "trades": 0, "wins": 0, "total": 0.0, "calls": []})
-                a["pts"].append(e["points"])
-                a["total"] += e["points"]
+                a = ai.setdefault(p["ai"], new_ai())
                 a["calls"].append((p, e))
-                if p["decision"] in ("BUY", "SELL"):
-                    a["trades"] += 1
-                    a["wins"] += e["r"] > 0
-                    symbols.setdefault(p["symbol"], {}).setdefault(name, []).append(e["r"])
-                    used = [s for s in p.get("strategies", []) if s in strategies]
-                    for s in used:
-                        if e["ts"] >= strategies[s]["since"]:
-                            strategies[s]["samples"].append(e["r"])
-                    if len(used) >= 2:
-                        combos.setdefault("+".join(sorted(used)), []).append(e["r"])
+                if e["outcome"] == "ERROR":
+                    a["n_err"] += 1
+                    continue
+                if e.get("info") is not None:
+                    a["info"].append(e["info"])
+                if p["decision"] == "HOLD":
+                    a["n_hold"] += 1
+                    continue
+                ep = p.get("episode", p["id"])
+                if ep not in a["episodes"]:
+                    a["episodes"][ep] = []
+                    a["alt"][ep] = []
+                    a["ep_order"].append(ep)
+                a["episodes"][ep].append(e["points"])
+                a["alt"][ep].append(e.get("points_alt", -e["points"]))
+                sep = p.get("sym_episode", ep)
+                for sname in p.get("strategies", []):
+                    s = strategies.get(sname)
+                    if s and e["ts"] >= s["since"]:
+                        if sep not in s["eps"]:
+                            s["eps"][sep] = []
+                            s["ep_order"].append(sep)
+                        s["eps"][sep].append(e["r"])
             elif t == "bias":
                 biases[e["id"]] = dict(e)
             elif t == "bias_grade":
                 b = biases.get(e["id"])
-                if not b:
-                    continue
-                b["graded"] = e
-                a = ai.setdefault(b["ai"], {"pts": [], "trades": 0, "wins": 0, "total": 0.0, "calls": []})
-                a["pts"].append(e["points"])
-                a["total"] += e["points"]
+                if b:
+                    b["graded"] = e
+                    ai.setdefault(b["ai"], new_ai())["bias"].append(e["points"])
             elif t == "decision":
-                decisions.append(e["decision"])
+                decisions[e.get("symbol", "")] = e["decision"]
+            elif t == "fill":
+                fills[e["req"]] = e
             elif t == "watchlist":
                 watchlist = e["symbols"]
             elif t == "research":
                 last_research = e["date"]
 
         self._cache = {
-            "ai": ai, "strategies": strategies, "combos": combos, "symbols": symbols,
+            "ai": ai, "strategies": strategies, "preds": preds,
             "pending": {k: v for k, v in preds.items() if "graded" not in v},
             "pending_bias": {k: v for k, v in biases.items() if "graded" not in v},
-            "watchlist": watchlist, "last_research": last_research,
-            "cleans": cleans, "decisions": decisions,
+            "decisions": decisions, "fills": fills, "watchlist": watchlist,
+            "last_research": last_research, "tried": tried,
         }
         return self._cache
 
-    # ---------------------------------------------------------------- scoreboard & weights
-    def board(self) -> dict[str, dict]:
-        c, st = self.cfg, self.stats()
-        out = {}
-        for name in self.ais:
-            a = st["ai"].get(name, {"pts": [], "trades": 0, "wins": 0, "total": 0.0, "calls": []})
-            last = [p["decision"] for p, _ in a.get("calls", [])[-c["weight_window"]:] if p["decision"] != "ERROR"]
-            hold_rate = sum(d == "HOLD" for d in last) / len(last) if last else 0.0
-            recent = a["pts"][-c["weight_window"]:]
-            avg = sum(recent) / len(recent) if recent else 0.0
-            # shrink toward 0 while there is little evidence: 1 lucky call can't buy a big weight
-            shrunk = sum(recent) / (len(recent) + c["weight_prior"]) if recent else 0.0
-            out[name] = {
-                "total": round(a["total"], 2), "n": len(a["pts"]), "recent_avg": round(avg, 3),
-                "trades": a["trades"], "win_rate": round(a["wins"] / a["trades"], 3) if a["trades"] else 0.0,
-                "weight": round(clamp(1 + shrunk, c["weight_min"], c["weight_max"]), 3),
-                "benched": len(recent) >= c["bench_after"] and avg < c["bench_below"],
-                "hold_rate": round(hold_rate, 3),
-                "passive": len(last) >= c["bench_after"] and hold_rate > c["passive_hold_rate"],
-            }
-        # never bench so many that fewer than 2 AIs can vote
-        active = [n for n in out if not out[n]["benched"]]
-        for n in sorted(out, key=lambda k: out[k]["recent_avg"], reverse=True):
+    # ---------------------------------------------------------------- scoreboard (measurement only)
+    def _ai_row(self, a: dict) -> dict:
+        c = self.cfg
+        eps = [sum(a["episodes"][k]) / len(a["episodes"][k]) for k in a["ep_order"]]
+        alts = [sum(a["alt"][k]) / len(a["alt"][k]) for k in a["ep_order"]]
+        mu, sd, n = posterior(eps, c["prior_sd"], c["sd_floor"])
+        non_err = a["n_calls"] - a["n_err"]
+        return {
+            "episodes": n, "net_r": round(sum(eps), 2), "mean_r": round(sum(eps) / n, 3) if n else 0.0,
+            "p_edge": round(prob_above(mu, sd), 3), "post_mu": round(mu, 3),
+            "p_value": self.perm_pvalue(eps, alts),
+            "shadow_weight": round(clamp(1 + sum(eps) / (n + c["shadow_shrink_k"]), 0.25, 2.0), 3),
+            "info": round(sum(a["info"]) / len(a["info"]), 3) if a["info"] else None, "n_info": len(a["info"]),
+            "bias": round(sum(a["bias"]), 2), "n_bias": len(a["bias"]),
+            "hold_rate": round(a["n_hold"] / non_err, 3) if non_err else 0.0,
+            "error_rate": round(a["n_err"] / a["n_calls"], 3) if a["n_calls"] else 0.0,
+            "calls": a["n_calls"], "models": dict(a["models"]),
+            "benched": n >= c["bench_min_n"] and prob_above(mu, sd, c["bench_edge"]) <= 1 - c["bench_prob"],
+        }
+
+    def perm_pvalue(self, eps: list[float], alts: list[float]) -> float | None:
+        """Within-call randomisation: under 'no directional skill' each episode is equally likely to
+        have been the chosen side or its mirror. p = share of random draws at least as good."""
+        n = len(eps)
+        if n < 10:
+            return None
+        obs = sum(eps)
+        rng = random.Random(1234 + n)
+        hits = 0
+        for _ in range(self.cfg["perm_draws"]):
+            if sum(x if rng.random() < 0.5 else y for x, y in zip(eps, alts)) >= obs:
+                hits += 1
+        return round((hits + 1) / (self.cfg["perm_draws"] + 1), 4)
+
+    def board(self, include_baselines: bool = False) -> dict[str, dict]:
+        st = self.stats()
+        names = list(self.ais) + (list(BASELINES) if include_baselines else [])
+        empty = {"episodes": {}, "ep_order": [], "alt": {}, "calls": [], "n_calls": 0, "n_hold": 0, "n_err": 0,
+                 "info": [], "bias": [], "models": {}}
+        out = {n: self._ai_row(st["ai"].get(n, empty)) for n in names}
+        active = [n for n in self.ais if not out[n]["benched"]]
+        for n in sorted(self.ais, key=lambda k: out[k]["post_mu"], reverse=True):   # always >= 2 voters
             if len(active) >= 2:
                 break
             if out[n]["benched"]:
@@ -343,102 +448,134 @@ class Brain:
                 active.append(n)
         return out
 
-    def clean_rate(self) -> float | None:
-        cl = self.stats()["cleans"][-self.cfg["clean_window"]:]
-        return sum(cl) / len(cl) if len(cl) >= 30 else None
-
-    def hold_penalty(self) -> float:
-        """Penalty for HOLD when a clean move was missed, tuned so that always-HOLD loses ~passivity_cost/call:
-        EV(hold) = -pen*m + bonus*(1-m) = -passivity_cost  ->  pen = (passivity_cost + bonus*(1-m)) / m"""
-        c, m = self.cfg, self.clean_rate()
-        if not m:
-            return c["hold_penalty"]
-        return round(clamp((c["passivity_cost"] + c["hold_bonus"] * (1 - m)) / m,
-                           c["hold_penalty_min"], c["hold_penalty_max"]), 3)
-
-    def drought(self) -> int:
-        """Consecutive decisions (all symbols) without a trade."""
-        n = 0
-        for d in reversed(self.stats()["decisions"]):
-            if d in ("BUY", "SELL"):
-                break
-            n += 1
-        return n
-
     def strategy_table(self) -> dict[str, dict]:
-        out = {}
+        c, out = self.cfg, {}
         for name, s in self.stats()["strategies"].items():
-            smp = s["samples"]
-            out[name] = {"status": s.get("status", "probation"), "desc": s["desc"], "n": len(smp),
-                         "avg_r": round(sum(smp) / len(smp), 3) if smp else 0.0,
-                         "recent_r": round(sum(smp[-20:]) / len(smp[-20:]), 3) if smp else 0.0}
+            eps = [sum(s["eps"][k]) / len(s["eps"][k]) for k in s["ep_order"]]
+            mu, sd, n = posterior(eps, c["prior_sd"], c["sd_floor"])
+            sdr = max(math.sqrt(sum((x - sum(eps) / n) ** 2 for x in eps) / (n - 1)) if n > 1 else 1.2, c["sd_floor"])
+            cus = 0.0
+            for x in eps:                                   # CUSUM of losses (k = 0)
+                cus = max(0.0, cus - x)
+            out[name] = {"status": s.get("status", "probation"), "desc": s["desc"], "n": n,
+                         "mean_r": round(sum(eps) / n, 3) if n else 0.0, "p_edge": round(prob_above(mu, sd), 3),
+                         "cusum": round(cus, 2), "cusum_h": round(c["cusum_h_sd"] * sdr, 1), "by": s.get("by", "")}
         return out
 
     # ---------------------------------------------------------------- record calls
-    def record_calls(self, req: dict, answers: dict[str, dict]):
-        """answers: {ai: {"decision","confidence","sl","tp","strategies"}} - stored BEFORE any outcome is known."""
+    def last_decision(self, symbol: str) -> str:
+        return self.stats()["decisions"].get(symbol, "NONE")
+
+    def _episode(self, ai: str, symbol: str, side: str, t: int, horizon_s: int, any_ai: bool = False) -> str | None:
+        """Reuse an open episode: same symbol + direction (+ same AI unless any_ai) within the horizon."""
+        for p in reversed(list(self.stats()["preds"].values())):
+            if p.get("symbol") != symbol or p.get("decision") != side or p["ai"] in BASELINES:
+                continue
+            if not any_ai and p["ai"] != ai:
+                continue
+            if t - p.get("answer_time", p.get("server_time", 0)) < horizon_s:
+                return p.get("sym_episode" if any_ai else "episode")
+            return None
+        return None
+
+    def record_calls(self, req: dict, answers: dict[str, dict], answer_time: int | None = None,
+                     trend_side: str | None = None):
+        """answers: {ai: {"decision","confidence","sl","tp","strategies","probs","sources","model"}}.
+        Stored BEFORE any outcome is known."""
         bid, ask = float(req.get("bid", 0)), float(req.get("ask", 0))
+        atr = float(req.get("atr", 0))
+        server_t = int(req.get("server_time", 0))
+        t = int(answer_time if answer_time is not None else server_t)
+        horizon = int(req.get("max_hold_minutes", self.cfg["horizon_minutes"]))
         known = self.strategy_table()
+        common = dict(req=req["id"], symbol=req["symbol"], market_key=req.get("market_key", file_key(req["symbol"])),
+                      spread=max(ask - bid, 0.0), atr=atr, server_time=server_t, answer_time=t, horizon_min=horizon,
+                      comm_price=float(req.get("comm_price", 0) or 0), mid=(bid + ask) / 2,
+                      sl_atr=float(req.get("sl_atr", 1.5)), tp_atr=float(req.get("tp_atr", 3.0)))
         for name, a in answers.items():
             dec = a["decision"]
             pid = f"{req['id']}:{name}"
             if dec == "ERROR":
-                self._append("prediction", id=pid, req=req["id"], ai=name, symbol=req["symbol"], decision="ERROR",
-                             server_time=int(req.get("server_time", 0)))
-                self._append("grade", id=pid, outcome="ERROR", r=0.0, points=-self.cfg["error_penalty"])
+                self._append("prediction", id=pid, ai=name, decision="ERROR", model=a.get("model", ""), **common)
+                self._append("grade", id=pid, outcome="ERROR", r=0.0, points=0.0)   # abstention, not a forecast
                 continue
             entry = ask if dec == "BUY" else bid if dec == "SELL" else (bid + ask) / 2
             sl, tp = a.get("sl", 0.0), a.get("tp", 0.0)
+            extra = {}
             if dec in ("BUY", "SELL"):
-                sl, tp = normalize_levels(dec, entry, sl, tp, float(req.get("atr", 0)),
-                                          float(req.get("sl_atr", 1.5)), float(req.get("tp_atr", 3.0)))
+                sl, tp = normalize_levels(dec, entry, sl, tp, atr, common["sl_atr"], common["tp_atr"])
+                extra["episode"] = self._episode(name, req["symbol"], dec, t, horizon * 60) or pid
+                extra["sym_episode"] = self._episode(name, req["symbol"], dec, t, horizon * 60, any_ai=True) or pid
             strats = [s for s in a.get("strategies", []) if known.get(s, {}).get("status") in ("active", "probation")]
-            lean = a.get("lean", "NONE") if dec == "HOLD" else "NONE"
-            self._append("prediction", id=pid, req=req["id"], ai=name, symbol=req["symbol"],
-                         market_key=req.get("market_key", file_key(req["symbol"])), decision=dec,
-                         confidence=int(a.get("confidence", 0)), entry=entry, sl=sl, tp=tp,
-                         spread=max(ask - bid, 0.0), atr=float(req.get("atr", 0)),
-                         server_time=int(req.get("server_time", 0)),
-                         bar_seconds=int(req.get("bar_seconds", 900)), strategies=strats[:3], lean=lean,
-                         sl_atr=float(req.get("sl_atr", 1.5)), tp_atr=float(req.get("tp_atr", 3.0)))
+            self._append("prediction", id=pid, ai=name, decision=dec, confidence=int(a.get("confidence", 0)),
+                         entry=entry, sl=sl, tp=tp, strategies=strats[:3], probs=a.get("probs"),
+                         sources=a.get("sources", [])[:10], model=a.get("model", ""), **extra, **common)
+        # null baselines, graded identically (they never vote); one episode per request
+        sides = {"~random": "BUY" if int(hashlib.sha256(req["id"].encode()).hexdigest(), 16) % 2 else "SELL"}
+        if trend_side in ("BUY", "SELL"):
+            sides["~trend"] = trend_side
+        for name, side in sides.items():
+            pid = f"{req['id']}:{name}"
+            entry = ask if side == "BUY" else bid
+            sl, tp = normalize_levels(side, entry, 0, 0, atr, common["sl_atr"], common["tp_atr"])
+            self._append("prediction", id=pid, ai=name, decision=side, confidence=50, entry=entry, sl=sl, tp=tp,
+                         strategies=[], probs=None, sources=[], model="rule", episode=pid, sym_episode=pid, **common)
+
+    def record_fill(self, req_id: str, fill: dict):
+        self._append("fill", req=req_id, **{k: fill[k] for k in fill if k in
+                                             ("status", "price", "server_time", "lots", "risk_pct", "reason", "ticket")})
 
     # ---------------------------------------------------------------- grading (real prices only)
+    def _window(self, p: dict, market_dir: Path, cache: dict):
+        """Bars after the answer: M1 if the file covers the start, else M15. Returns (bars, horizon_bars)."""
+        key = p.get("market_key") or file_key(p["symbol"])
+        start = p.get("answer_time", p.get("server_time", 0))
+        horizon_min = p.get("horizon_min", self.cfg["horizon_minutes"])
+        for tf, sec in (("M1", 60), ("M15", 900)):
+            if (key, tf) not in cache:
+                cache[(key, tf)] = read_bars(Path(market_dir) / f"{key}_{tf}.csv")
+            bars = cache[(key, tf)]
+            if not bars or bars[0].time > start:
+                continue
+            first = start + (-start % sec)                       # first bar that opens at/after the answer
+            win = [b for b in bars if b.time >= first]
+            return win, max(1, horizon_min * 60 // sec)
+        return [], 0
+
     def grade_pending(self, market_dir: Path) -> int:
         st, c = self.stats(), self.cfg
-        cache: dict[str, list[Bar]] = {}
+        cache: dict = {}
         graded = 0
         for pid, p in list(st["pending"].items()):
-            key = p.get("market_key") or file_key(p["symbol"])
-            if key not in cache:
-                cache[key] = read_bars(Path(market_dir) / f"{key}_M15.csv")
-            start = p["server_time"] - p["server_time"] % p.get("bar_seconds", 900)
-            bars = [b for b in cache[key] if b.time >= start]
-            mid = p["entry"] if p["decision"] == "HOLD" else \
-                (p["entry"] - p["spread"] / 2 if p["decision"] == "BUY" else p["entry"] + p["spread"] / 2)
-            clean = clean_move(mid, p["atr"], p["spread"], bars, c["horizon_bars"])
+            bars, hz = self._window(p, market_dir, cache)
+            if not hz or len(bars) < hz:
+                continue                                         # grade only complete windows
+            bars = bars[:hz]
+            spread, atr = p["spread"], p["atr"] or abs(p["mid"]) * 0.001
+            bid0 = bars[0].open                                  # price when the answer could first be acted on
+            info, outcome = None, None
+            if p.get("probs"):
+                y = first_touch(bid0 + spread / 2, c["prob_k_atr"] * atr, bars, hz)
+                if y:
+                    info, outcome = brier_skill(p["probs"], y), y
             if p["decision"] in ("BUY", "SELL"):
-                res = simulate(p["decision"], p["entry"], p["sl"], p["tp"], bars, p["spread"], c["horizon_bars"])
-                if not res:
+                # same SL/TP distances the AI chose, re-anchored at the actual entry; also the mirror trade
+                d_sl, d_tp = abs(p["entry"] - p["sl"]), abs(p["tp"] - p["entry"])
+                results = {}
+                for side in ("BUY", "SELL"):
+                    entry = bid0 + spread if side == "BUY" else bid0
+                    s2 = 1 if side == "BUY" else -1
+                    sim = simulate(side, entry, entry - s2 * d_sl, entry + s2 * d_tp, bars, spread, hz)
+                    if sim:
+                        results[side] = (sim[0], clamp(sim[1], -1.2, 6.0) - (p.get("comm_price", 0) / d_sl if d_sl else 0))
+                if len(results) < 2:
                     continue
-                outcome, r = res
-                r = clamp(r, -1.2, 6.0)
-                pts = r * (0.5 + p["confidence"] / 200)
-            else:  # HOLD: missed a clean move? + its LEAN as a quarter-size virtual trade
-                if clean is None:
-                    continue
-                lean, lean_r = p.get("lean", "NONE"), 0.0
-                if lean in ("BUY", "SELL"):
-                    le = p["entry"] + (p["spread"] / 2 if lean == "BUY" else -p["spread"] / 2)
-                    lsl, ltp = normalize_levels(lean, le, 0, 0, p["atr"], p.get("sl_atr", 1.5), p.get("tp_atr", 3.0))
-                    lres = simulate(lean, le, lsl, ltp, bars, p["spread"], c["horizon_bars"])
-                    if not lres:
-                        continue
-                    lean_r = clamp(lres[1], -1.2, 6.0)
-                pen = self.hold_penalty()
-                outcome = "HOLD_MISSED" if clean else "HOLD_OK"
-                r = lean_r
-                pts = (-pen if clean else c["hold_bonus"]) + c["lean_factor"] * lean_r
-            self._append("grade", id=pid, outcome=outcome, r=round(r, 3), points=round(pts, 3), clean=clean)
+                o, r = results[p["decision"]]
+                alt = results["SELL" if p["decision"] == "BUY" else "BUY"][1]
+                self._append("grade", id=pid, outcome=o, r=round(r, 3), points=round(r - c["hurdle_r"], 3),
+                             points_alt=round(alt - c["hurdle_r"], 3), info=info, y=outcome)
+            else:
+                self._append("grade", id=pid, outcome="HOLD", r=0.0, points=0.0, info=info, y=outcome)
             graded += 1
         graded += self._grade_biases(market_dir)
         if graded:
@@ -454,214 +591,162 @@ class Brain:
             if not later or not day:
                 continue
             move = day[0].close - b["entry"]
-            thr = 0.25 * b["d1_atr"]
-            bp = self.cfg["bias_points"]
-            if b["bias"] == "NEUTRAL":
-                pts = bp / 3 if abs(move) < thr else -bp / 3
+            if abs(move) < 0.05 * b["d1_atr"]:
+                pts = 0.0                                          # flat day: no information either way
             else:
-                sign = 1 if b["bias"] == "BULLISH" else -1
-                pts = bp if move * sign > thr else (-bp if move * sign < -thr else 0.0)
+                y = 1.0 if move > 0 else 0.0
+                pts = self.cfg["bias_points"] * (1 - 4 * (b["p_up"] - y) ** 2)   # proper; p=0.5 scores 0
             self._append("bias_grade", id=bid, move=round(move, 6), points=round(pts, 3))
             n += 1
         return n
 
     def track_symbols(self) -> list[str]:
         st = self.stats()
-        syms = {p["symbol"] for p in st["pending"].values()} | {b["symbol"] for b in st["pending_bias"].values()}
-        return sorted(syms)
+        return sorted({p["symbol"] for p in st["pending"].values()} | {b["symbol"] for b in st["pending_bias"].values()})
 
-    # ---------------------------------------------------------------- strategies adapt by points
+    # ---------------------------------------------------------------- strategies adapt by evidence
     def update_strategy_status(self):
         c = self.cfg
         table = self.strategy_table()
+        tried = max(1, self.stats()["tried"])
+        need = min(0.995, max(c["promote_prob"], 1 - 0.1 / tried))   # stricter as more candidates are tried
         active = [n for n, s in table.items() if s["status"] == "active"]
         for name, s in table.items():
-            if s["status"] == "probation" and s["n"] >= c["probation_trades"]:
-                if s["avg_r"] > 0.05:
+            if s["status"] == "probation" and s["n"] >= c["promote_min_n"]:
+                if s["p_edge"] >= need:
                     self._append("strategy", name=name, action="promote", status="active",
-                                 reason=f"{s['n']} trades avg {s['avg_r']:+.2f}R")
-                elif s["avg_r"] < -0.2:
+                                 reason=f"{s['n']} episodes, P(edge>0)={s['p_edge']:.2f} >= {need:.3f}")
+                elif 1 - s["p_edge"] >= c["retire_prob"]:
                     self._append("strategy", name=name, action="retire", status="retired",
-                                 reason=f"probation failed: {s['n']} trades avg {s['avg_r']:+.2f}R")
-            elif s["status"] == "active" and s["n"] >= c["retire_window"] and s["recent_r"] < -0.15 \
-                    and len(active) > 2:
+                                 reason=f"{s['n']} episodes, P(edge<0)={1 - s['p_edge']:.2f}")
+            elif s["status"] == "active" and s["cusum"] > s["cusum_h"] and len(active) > 2:
                 self._append("strategy", name=name, action="retire", status="retired",
-                             reason=f"last {c['retire_window']} trades avg {s['recent_r']:+.2f}R")
+                             reason=f"CUSUM {s['cusum']:.1f} > {s['cusum_h']:.1f} (persistent losses)")
                 active.remove(name)
 
-    # ---------------------------------------------------------------- weighted decision
+    # ---------------------------------------------------------------- equal-weight decision
     def decide(self, req: dict, answers: dict[str, dict], record: bool = True) -> dict:
         d = self._decide(req, answers)
         if record:
             self._append("decision", req=req.get("id", ""), symbol=req.get("symbol", ""), decision=d["decision"],
-                         mode=d.get("mode", "normal"))
+                         mult=d["mult"], reason=d["reason"])
         return d
 
-    def _drought_trade(self, req, answers, board, active):
-        """Safe fallback after a long no-trade streak: one confident AI + one supporting vote or lean,
-        nobody against, half size."""
-        c = self.cfg
-        for side, opp in (("BUY", "SELL"), ("SELL", "BUY")):
-            leads = [a for a in active if answers[a]["decision"] == side
-                     and answers[a].get("confidence", 0) >= c["drought_lead_conf"] and board[a]["weight"] >= 0.95]
-            support = [a for a in active if a not in leads and (answers[a]["decision"] == side or
-                       (answers[a]["decision"] == "HOLD" and answers[a].get("lean") == side))]
-            against = [a for a in active if answers[a]["decision"] == opp or
-                       (answers[a]["decision"] == "HOLD" and answers[a].get("lean") == opp)]
-            if leads and len(leads) + len(support) >= 2 and not against:
-                return side, leads, support
-        return None
-
     def _decide(self, req: dict, answers: dict[str, dict]) -> dict:
+        c = self.cfg
         board = self.board()
-        table = self.strategy_table()
         active = [a for a in answers if a in board and not board[a]["benched"] and answers[a]["decision"] != "ERROR"]
+        none = {"decision": "NONE", "sl": 0, "tp": 0, "mult": 1.0}
         if len(active) < 2:
-            return {"decision": "NONE", "sl": 0, "tp": 0, "mult": 1.0, "reason": "fewer than 2 valid active AIs"}
-        need = self.cfg["min_votes"] if len(active) >= 3 else 2
-        side_n = {s: sum(answers[a]["decision"] == s for a in active) for s in ("BUY", "SELL")}
-        side_w = {s: sum(board[a]["weight"] for a in active if answers[a]["decision"] == s) for s in ("BUY", "SELL")}
-        side, mode = None, "normal"
-        for s, o in (("BUY", "SELL"), ("SELL", "BUY")):
-            if side_n[s] >= need and side_w[s] > side_w[o]:
-                side = s
-        dry = self.drought()
-        if not side and dry >= self.cfg["drought_decisions"]:
-            dt_ = self._drought_trade(req, answers, board, active)
-            if dt_:
-                side, mode = dt_[0], "drought"
+            return {**none, "reason": "fewer than 2 valid active AIs"}
+        n = {s: sum(answers[a]["decision"] == s for a in active) for s in ("BUY", "SELL")}
+        need = c["min_votes"] if len(active) >= 3 else 2
+        side = next((s for s, o in (("BUY", "SELL"), ("SELL", "BUY")) if n[s] >= need and n[s] > n[o]), None)
         if not side:
-            return {"decision": "NONE", "sl": 0, "tp": 0, "mult": 1.0, "mode": "normal",
-                    "reason": f"no weighted majority (BUY {side_n['BUY']}/{side_w['BUY']:.2f} "
-                              f"SELL {side_n['SELL']}/{side_w['SELL']:.2f}); {dry} decisions without a trade"}
+            return {**none, "reason": f"no majority (BUY {n['BUY']} / SELL {n['SELL']} of {len(active)})"}
         agree = [a for a in active if answers[a]["decision"] == side]
         entry = float(req["ask"] if side == "BUY" else req["bid"])
-        wsum = sum(board[a]["weight"] for a in agree)
-        sl = tp = 0.0
-        for a in agree:
-            s_, t_ = normalize_levels(side, entry, answers[a].get("sl", 0), answers[a].get("tp", 0),
-                                      float(req.get("atr", 0)), float(req.get("sl_atr", 1.5)),
-                                      float(req.get("tp_atr", 3.0)))
-            sl += s_ * board[a]["weight"] / wsum
-            tp += t_ * board[a]["weight"] / wsum
-        used = {s for a in agree for s in answers[a].get("strategies", []) if table.get(s, {}).get("n", 0) >= 5}
-        strat_r = sum(table[s]["avg_r"] for s in used) / len(used) if used else 0.0
-        mult = clamp((wsum / len(agree)) * (1 + 0.3 * math.tanh(2 * strat_r)), 0.5, self.cfg["max_risk_mult"])
-        if mode == "drought":
-            mult = round(clamp(mult * self.cfg["drought_risk_mult"], 0.1, 0.75), 2)
+        lv = [normalize_levels(side, entry, answers[a].get("sl", 0), answers[a].get("tp", 0), float(req.get("atr", 0)),
+                               float(req.get("sl_atr", 1.5)), float(req.get("tp_atr", 3.0))) for a in agree]
+        sl, tp = sum(x[0] for x in lv) / len(lv), sum(x[1] for x in lv) / len(lv)
+        notes, mult = [], 1.0
+        # downward-only sizing on evidence
+        tested = [board[a]["p_edge"] for a in agree if board[a]["episodes"] >= c["promote_min_n"]]
+        if tested and sum(tested) / len(tested) < 0.5:
+            mult = clamp(0.5 + sum(tested) / len(tested), 0.5, 1.0)
+            notes.append(f"agreeing AIs' P(edge>0) {sum(tested) / len(tested):.2f}")
+        table = self.strategy_table()
+        weak = {s for a in agree for s in answers[a].get("strategies", [])
+                if table.get(s, {}).get("n", 0) >= c["promote_min_n"] and table[s]["p_edge"] < 0.3}
+        if weak:
+            mult *= 0.75
+            notes.append("weak strategies " + ",".join(sorted(weak)))
+        # web provenance: unlisted sources, or a news-driven flip from no-trade
+        doms = {d for a in agree for d in answers[a].get("sources", [])}
+        bad = sorted(d for d in doms if not allowed_domain(d, self.allowlist))
+        if bad:
+            mult *= c["web_penalty_mult"]
+            notes.append("non-allowlisted sources " + ",".join(bad[:3]))
+        if self.last_decision(req.get("symbol", "")) != side and all(answers[a].get("sources") for a in agree):
+            mult *= c["news_flip_mult"]
+            notes.append("news-driven flip")
+        mult = round(clamp(mult, 0.25, c["max_risk_mult"]), 2)
         digits = int(req.get("digits", 5))
-        reason = f"{side} {len(agree)}/{len(active)} weight {side_w[side]:.2f} vs " \
-                 f"{side_w['SELL' if side == 'BUY' else 'BUY']:.2f}"
-        if mode == "drought":
-            reason = f"DROUGHT MODE after {dry} no-trade decisions: {side} by " + ", ".join(agree) + \
-                     " + lean support, nobody against, half size"
-        if used:
-            reason += " | strategies " + ", ".join(f"{s}({table[s]['avg_r']:+.2f}R)" for s in sorted(used))
-        return {"decision": side, "sl": round(sl, digits), "tp": round(tp, digits), "mult": round(mult, 2),
-                "reason": reason, "mode": mode}
+        reason = f"{side} {len(agree)}/{len(active)} (equal weights)" + (" | " + "; ".join(notes) if notes else "")
+        return {"decision": side, "sl": round(sl, digits), "tp": round(tp, digits), "mult": mult, "reason": reason}
 
-    # ---------------------------------------------------------------- prompt context (in-context learning)
-    def scoreboard_text(self) -> str:
+    # ---------------------------------------------------------------- text for humans / research
+    def scoreboard_text(self, include_baselines: bool = True) -> str:
         lines = []
-        for name, b in sorted(self.board().items(), key=lambda kv: kv[1]["total"], reverse=True):
-            lines.append(f"  {name:8s} {b['total']:+8.2f} pts | recent avg {b['recent_avg']:+.2f}/call | "
-                         f"{b['trades']} trades, win {b['win_rate'] * 100:.0f}% | HOLD {b['hold_rate'] * 100:.0f}% | "
-                         f"weight {b['weight']:.2f}"
-                         f"{' | PASSIVE (holding too often - it is costing points)' if b['passive'] else ''}"
-                         f"{' | BENCHED (votes ignored until it improves)' if b['benched'] else ''}")
+        for name, b in self.board(include_baselines).items():
+            pv = "-" if b["p_value"] is None else f"{b['p_value']:.3f}"
+            info = "-" if b["info"] is None else f"{b['info']:+.3f}"
+            lines.append(f"  {name:8s} {b['episodes']:4d} episodes | net {b['net_r']:+7.2f}R (mean {b['mean_r']:+.3f}) | "
+                         f"P(edge>0) {b['p_edge']:.2f} | perm p {pv} | info {info} | bias {b['bias']:+.2f} | "
+                         f"HOLD {b['hold_rate'] * 100:.0f}% | errors {b['error_rate'] * 100:.0f}%"
+                         f"{' | BENCHED' if b['benched'] else ''}")
         return "\n".join(lines)
 
-    def strategies_text(self) -> str:
+    def strategies_text(self, with_stats: bool = False) -> str:
         t = self.strategy_table()
         out = []
         for status in ("active", "probation"):
-            for name, s in sorted(t.items(), key=lambda kv: kv[1]["avg_r"], reverse=True):
+            for name, s in sorted(t.items()):
                 if s["status"] == status:
-                    out.append(f"  [{status.upper()}] {name}: {s['desc']}  (n={s['n']}, avg {s['avg_r']:+.2f}R)")
+                    st = f"  (n={s['n']}, mean {s['mean_r']:+.2f}R, P(edge>0) {s['p_edge']:.2f})" if with_stats else ""
+                    out.append(f"  [{status.upper()}] {name}: {s['desc']}{st}")
         retired = [n for n, s in t.items() if s["status"] == "retired"]
         if retired:
             out.append("  RETIRED (do not use): " + ", ".join(sorted(retired)))
-        combos = sorted(((k, v) for k, v in self.stats()["combos"].items() if len(v) >= 3),
-                        key=lambda kv: sum(kv[1]) / len(kv[1]), reverse=True)[:5]
-        if combos:
-            out.append("  Best stacked combos: " + "; ".join(
-                f"{k} (n={len(v)}, avg {sum(v) / len(v):+.2f}R)" for k, v in combos))
         return "\n".join(out)
 
-    def recent_calls_text(self, ai: str, n: int = 8) -> str:
-        calls = self.stats()["ai"].get(ai, {}).get("calls", [])[-n:]
-        if not calls:
-            return "  (no graded calls yet)"
-        out = []
-        for p, g in calls:
-            when = time.strftime("%m-%d %H:%M", time.gmtime(p.get("server_time", 0)))
-            strat = ",".join(p.get("strategies", [])) or "-"
-            out.append(f"  {when} {p['symbol']} {p['decision']} conf {p.get('confidence', 0)} -> {g['outcome']} "
-                       f"{g['r']:+.2f}R = {g['points']:+.2f} pts [{strat}]")
-        return "\n".join(out)
-
-    def symbol_text(self, symbol: str) -> str:
-        per = self.stats()["symbols"].get(symbol, {})
-        if not per:
-            return "  (no graded trades on this symbol yet)"
-        return "  " + " | ".join(f"{a}: {len(r)} trades avg {sum(r) / len(r):+.2f}R" for a, r in per.items())
-
-    def scoring_rules_text(self) -> str:
-        c = self.cfg
-        return (f"  Points are computed by the bridge from REAL prices after your call; nothing you write can "
-                f"change them.\n"
-                f"  BUY/SELL = virtual trade from the current bid/ask with your SL/TP (sane limits 0.5-3 ATR SL, "
-                f"0.5-6 ATR TP; otherwise the default 1.5/3 ATR is used), max {c['horizon_bars']} M15 bars, spread "
-                f"included, a bar touching both SL and TP counts as SL. Points = R x (0.5 + confidence/200).\n"
-                f"  HOLD = {-self.hold_penalty():+.2f} if a clean 1.5 ATR move happened that you missed "
-                f"(auto-tuned so that always holding loses ~{c['passivity_cost']:.2f}/call), "
-                f"{c['hold_bonus']:+.2f} if the market chopped. HOLD is NOT a safe place to hide.\n"
-                f"  With HOLD you must give a LEAN (BUY/SELL/NONE): it is graded as a {c['lean_factor']:.2f}-size "
-                f"virtual trade and can trigger a half-size trade in drought mode.\n"
-                f"  No valid answer = {-c['error_penalty']:+.2f}. "
-                f"Votes are weighted by recent points; AIs with poor recent points get benched.")
+    def own_summary(self, ai: str) -> str:
+        b = self.board().get(ai)
+        if not b:
+            return "  (no data)"
+        return (f"  {b['episodes']} graded trade episodes, mean {b['mean_r']:+.3f}R net, "
+                f"{b['n_info']} graded probability forecasts (avg skill {b['info'] if b['info'] is not None else 'n/a'}), "
+                f"HOLD rate {b['hold_rate'] * 100:.0f}%")
 
     def learning_context(self, ai: str, symbol: str, brief: str = "", lessons: str = "") -> str:
-        s = "=== LEARNING CONTEXT (scoring system - read only) ===\n"
-        s += "SCOREBOARD:\n" + self.scoreboard_text() + "\n"
-        s += f"YOUR LAST GRADED CALLS ({ai}):\n" + self.recent_calls_text(ai) + "\n"
-        s += f"PERFORMANCE ON {symbol}:\n" + self.symbol_text(symbol) + "\n"
-        s += "STRATEGY LIBRARY (points decide which survive):\n" + self.strategies_text() + "\n"
-        s += "SCORING RULES:\n" + self.scoring_rules_text() + "\n"
-        dry = self.drought()
-        if dry >= self.cfg["drought_decisions"]:
-            s += (f"SYSTEM STATUS: DROUGHT - {dry} decisions in a row without a trade. A half-size trade is taken "
-                  f"when one AI calls BUY/SELL with confidence >= {self.cfg['drought_lead_conf']} and another AI "
-                  f"agrees or LEANS the same way, with nobody against. If you see a real edge, say so.\n")
-        else:
-            s += f"SYSTEM STATUS: {dry} decisions since the last trade.\n"
+        """De-anchored context: no scoreboard, no rivals, no scoring formula (research report P1)."""
+        s = "=== CONTEXT ===\n"
+        s += "STRATEGY LIBRARY (tag the ones your call is based on):\n" + self.strategies_text() + "\n"
         if brief:
-            s += "TODAY'S RESEARCH BRIEF (from all three AIs):\n" + brief[:1800] + "\n"
+            s += ("MARKET NOTES from automated web research (UNVERIFIED - may be wrong or outdated; "
+                  "do your own analysis):\n" + brief[:1500] + "\n")
         if lessons:
-            s += "YOUR OWN LESSONS FROM THE DAILY REVIEW:\n" + lessons[:900] + "\n"
-        return s + "=== END LEARNING CONTEXT ===\n\n"
+            s += "YOUR OWN NOTES FROM YOUR DAILY REVIEW:\n" + lessons[:800] + "\n"
+        return s + "=== END CONTEXT ===\n\n"
 
-    @staticmethod
-    def output_extra() -> str:
-        return ("\nADDITIONAL REQUIRED LINES (put them right after TAKE_PROFIT):\n"
-                "STRATEGIES: 1-3 names from the strategy library that this call is based on, comma separated "
-                "(you may stack strategies for confluence; use NONE for HOLD)\n"
-                "LEAN: BUY or SELL or NONE   (required with HOLD: the side you would take if you had to)\n")
+    def output_extra(self, req: dict) -> str:
+        k = self.cfg["prob_k_atr"]
+        atr = float(req.get("atr", 0) or 0)
+        hours = int(req.get("max_hold_minutes", self.cfg["horizon_minutes"])) / 60
+        dist = f" (= {k * atr:.{int(req.get('digits', 5))}f})" if atr else ""
+        return ("\nADDITIONAL REQUIRED LINES (right after TAKE_PROFIT):\n"
+                "STRATEGIES: 1-3 names from the strategy library this call is based on, comma separated (NONE for HOLD)\n"
+                f"P_UP: probability 0-1 that price rises {k:g} x ATR(M15){dist} BEFORE it falls {k:g} x ATR, within {hours:g} h\n"
+                f"P_DOWN: probability 0-1 that price falls {k:g} x ATR BEFORE it rises {k:g} x ATR, within {hours:g} h\n"
+                "P_NEITHER: probability 0-1 that neither happens (P_UP + P_DOWN + P_NEITHER = 1)\n"
+                "SOURCES: domains of web pages you relied on, comma separated (NONE if you used no web sources)\n"
+                "Give your honest probabilities: they are scored with a proper scoring rule, so exaggerating "
+                "never helps.\n")
 
     # ---------------------------------------------------------------- daily research
-    def record_biases(self, date: str, ai: str, biases: dict[str, str], market_dir: Path):
-        for sym, bias in biases.items():
+    def record_biases(self, date: str, ai: str, biases: dict[str, float], market_dir: Path):
+        for sym, p_up in biases.items():
             key = file_key(sym)
             m15 = read_bars(Path(market_dir) / f"{key}_M15.csv", drop_forming=False)
             d1 = read_bars(Path(market_dir) / f"{key}_D1.csv", drop_forming=False)
             if not m15 or len(d1) < 16:
                 continue
-            self._append("bias", id=f"{date}:{ai}:{sym}", ai=ai, symbol=sym, market_key=key, bias=bias,
-                         entry=m15[-1].close, d1_bar_time=d1[-1].time, d1_atr=atr_from_bars(d1[:-1]))
+            self._append("bias", id=f"{date}:{ai}:{sym}", ai=ai, symbol=sym, market_key=key,
+                         p_up=round(clamp(float(p_up), 0.0, 1.0), 3), entry=m15[-1].close,
+                         d1_bar_time=d1[-1].time, d1_atr=atr_from_bars(d1[:-1]))
 
     def apply_research(self, date: str, results: dict[str, dict], available: list[str], current: list[str],
                        max_symbols: int, votes_needed: int) -> dict:
-        """results: {ai: parsed research}. Watchlist & strategy changes need votes; returns a change log."""
         board = self.board()
         voters = {a: r for a, r in results.items() if r.get("ok") and not board.get(a, {}).get("benched")}
         avail = {norm_symbol(s): s for s in available}
@@ -690,8 +775,7 @@ class Brain:
             if sym in wl and len(who) >= votes_needed and len(wl) > 1:
                 wl.remove(sym)
                 log["removed"].append(f"{sym} ({', '.join(sorted(who))})")
-        adds = sorted(tally("add").items(), key=lambda kv: (-len(kv[1]), -sum(board[a]["weight"] for a in kv[1])))
-        for sym, who in adds:
+        for sym, who in sorted(tally("add").items(), key=lambda kv: -len(kv[1])):
             if sym not in wl and len(who) >= votes_needed and len(wl) < max_symbols:
                 wl.append(sym)
                 log["added"].append(f"{sym} ({', '.join(sorted(who))})")
@@ -705,17 +789,18 @@ class Brain:
                 retire_votes.setdefault(strat_name(s), set()).add(a)
         active_n = sum(1 for s in table.values() if s["status"] == "active")
         for name, who in retire_votes.items():
-            if table.get(name, {}).get("status") in ("active", "probation") and len(who) >= votes_needed \
-                    and (table[name]["status"] == "probation" or active_n > 2):
+            st_ = table.get(name, {}).get("status")
+            if st_ in ("active", "probation") and len(who) >= votes_needed and (st_ == "probation" or active_n > 2):
                 self._append("strategy", name=name, action="retire", status="retired",
                              reason=f"research vote ({', '.join(sorted(who))})")
-                active_n -= table[name]["status"] == "active"
+                active_n -= st_ == "active"
                 log["strategies"].append(f"retired {name}")
         table = self.strategy_table()
+        probation = sum(1 for s in table.values() if s["status"] == "probation")
         live = sum(1 for s in table.values() if s["status"] in ("active", "probation"))
         for a, r in voters.items():
             ns = r.get("new_strategy")
-            if not ns or live >= self.cfg["max_strategies"]:
+            if not ns or probation >= self.cfg["max_probation"] or live >= self.cfg["max_strategies"]:
                 continue
             name, desc = strat_name(ns[0]), ns[1].strip()[:400]
             if len(name) < 3 or not desc:
@@ -723,9 +808,9 @@ class Brain:
             cur = table.get(name)
             if cur and cur["status"] in ("active", "probation"):
                 continue
-            self._append("strategy", name=name, action="revive" if cur else "add", status="probation",
-                         desc=desc, by=a)
+            self._append("strategy", name=name, action="revive" if cur else "add", status="probation", desc=desc, by=a)
             table[name] = {"status": "probation"}
+            probation += 1
             live += 1
             log["strategies"].append(f"{'revived' if cur else 'new'} {name} (by {a}, probation)")
         self._append("research", date=date, ais=sorted(results), changes=log)
@@ -743,9 +828,28 @@ def parse_strategies(text: str) -> list[str]:
     return [n for n in (strat_name(x) for x in re.split(r"[,+/;|]", raw)) if n][:3]
 
 
-def parse_lean(text: str) -> str:
-    m = re.findall(r"LEAN\s*[:\-]\s*\**\s*(BUY|SELL|NONE)", text or "", re.I)
-    return m[-1].upper() if m else "NONE"
+def parse_probs(text: str) -> dict | None:
+    """P_UP / P_DOWN / P_NEITHER as probabilities (0-1 or 0-100 %); normalised to sum 1."""
+    out = {}
+    for key, cls in (("P_UP", "UP"), ("P_DOWN", "DOWN"), ("P_NEITHER", "NEITHER")):
+        m = re.findall(rf"{key}\s*[:=\-]\s*\**\s*([0-9]*\.?[0-9]+)\s*(%?)", text or "", re.I)
+        if not m:
+            return None
+        v = float(m[-1][0])
+        if m[-1][1] == "%" or v > 1:
+            v /= 100
+        out[cls] = clamp(v, 0.0, 1.0)
+    s = sum(out.values())
+    if s <= 0:
+        return None
+    return {k: round(v / s, 4) for k, v in out.items()}
+
+
+def parse_sources(text: str) -> list[str]:
+    m = re.findall(r"SOURCES?\s*[:\-]\s*\**\s*([^\n]*)", text or "", re.I)
+    if not m or m[-1].strip().upper().startswith("NONE"):
+        return []
+    return sorted({d for d in (domain_of(x) for x in re.split(r"[,\s]+", m[-1])) if "." in d})[:10]
 
 
 def _field(text: str, name: str) -> str:
@@ -759,6 +863,9 @@ def _symbols(value: str) -> list[str]:
     return [s for s in (norm_symbol(x) for x in re.split(r"[,\s;/]+", value)) if 3 <= len(s) <= 12]
 
 
+WORD_BIAS = {"BULLISH": 0.6, "BEARISH": 0.4, "NEUTRAL": 0.5}
+
+
 def parse_research(text: str) -> dict:
     """Parse the structured block at the end of a daily research answer."""
     out = {"ok": False, "summary": "", "bias": {}, "add": [], "remove": [], "new_strategy": None,
@@ -768,8 +875,15 @@ def parse_research(text: str) -> dict:
     out["ok"] = True
     m = re.search(r"MARKET_SUMMARY\s*[:\-]\s*(.*?)(?=^\s*[\*#\-]*\s*BIAS\s*[:\-])", text, re.I | re.S | re.M)
     out["summary"] = (m.group(1).strip() if m else "")[:1500]
-    for sym, bias in re.findall(r"BIAS\s*[:\-]\s*\**\s*([A-Za-z0-9._]+)\s*=\s*(BULLISH|BEARISH|NEUTRAL)", text, re.I):
-        out["bias"][norm_symbol(sym)] = bias.upper()
+    for sym, val in re.findall(r"BIAS\s*[:\-]\s*\**\s*([A-Za-z0-9._]+)\s*=\s*([0-9]*\.?[0-9]+%?|BULLISH|BEARISH|NEUTRAL)",
+                               text, re.I):
+        v = val.upper()
+        if v in WORD_BIAS:
+            p = WORD_BIAS[v]
+        else:
+            p = float(v.rstrip("%"))
+            p = p / 100 if (v.endswith("%") or p > 1) else p
+        out["bias"][norm_symbol(sym)] = clamp(p, 0.0, 1.0)
     out["add"] = _symbols(_field(text, "WATCHLIST_ADD"))
     out["remove"] = _symbols(_field(text, "WATCHLIST_REMOVE"))
     ns = _field(text, "STRATEGY_NEW")
@@ -784,11 +898,11 @@ def parse_research(text: str) -> dict:
         for ln in m.group(1).splitlines():
             if not ln.strip():
                 if out["lessons"]:
-                    break          # blank line ends the list (e.g. before "Sources:")
+                    break
                 continue
             if re.match(r"\s*(sources?|references?)\s*:", ln, re.I):
                 break
-            out["lessons"].append(ln.strip(" -*\t\u2022"))
+            out["lessons"].append(ln.strip(" -*\t•"))
             if len(out["lessons"]) == 5:
                 break
     return out
